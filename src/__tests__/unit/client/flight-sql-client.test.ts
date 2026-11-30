@@ -1,15 +1,19 @@
-import { create, toBinary } from "@bufbuild/protobuf"
+import { create, fromBinary, toBinary } from "@bufbuild/protobuf"
+import { anyPack, AnySchema } from "@bufbuild/protobuf/wkt"
 import { type RecordBatch, type Table, tableFromArrays } from "apache-arrow"
+import fc from "fast-check"
 import { describe, expect, it, vi } from "vitest"
 
-import { FlightError } from "../../../client/errors.js"
+import { FlightDecodeError, FlightError } from "../../../client/errors.js"
 import type { FlightClient } from "../../../client/flight-client.js"
 import { FlightSqlClient } from "../../../client/flight-sql-client.js"
 import { encodeTableToFlightData } from "../../../client/ipc.js"
 import type { FlightData, FlightInfo } from "../../../gen/arrow/flight/Flight_pb.js"
 import {
   ActionBeginTransactionResultSchema,
+  ActionCreatePreparedStatementRequestSchema,
   ActionCreatePreparedStatementResultSchema,
+  CommandStatementQuerySchema,
   DoPutUpdateResultSchema
 } from "../../../gen/arrow/flight/FlightSql_pb.js"
 
@@ -58,8 +62,7 @@ function createMockPreparedStatementResponse(): { body: Uint8Array } {
     datasetSchema: new Uint8Array(),
     parameterSchema: new Uint8Array()
   })
-  const result = toBinary(ActionCreatePreparedStatementResultSchema, msg)
-  return { body: result }
+  return { body: toBinary(AnySchema, anyPack(ActionCreatePreparedStatementResultSchema, msg)) }
 }
 
 // Helper to create a mock update result response
@@ -74,8 +77,7 @@ function createMockTransactionResponse(): { body: Uint8Array } {
   const msg = create(ActionBeginTransactionResultSchema, {
     transactionId: new Uint8Array([10, 20, 30, 40])
   })
-  const result = toBinary(ActionBeginTransactionResultSchema, msg)
-  return { body: result }
+  return { body: toBinary(AnySchema, anyPack(ActionBeginTransactionResultSchema, msg)) }
 }
 
 // Create mock FlightClient factory
@@ -823,6 +825,138 @@ describe("FlightSqlClient", () => {
         expect.objectContaining({
           cmd: expect.any(Uint8Array)
         })
+      )
+    })
+  })
+
+  // qualithm/pm#5305: Any envelopes go through @bufbuild/protobuf, not a hand-written parser.
+  describe("Any envelope", () => {
+    /** The encoding the hand-written packAny produced, for checking the wire stays the same. */
+    function legacyPackAny(typeName: string, data: Uint8Array): Uint8Array {
+      const varint = (value: number): number[] => {
+        const out: number[] = []
+        while (value >= 0x80) {
+          out.push((value & 0x7f) | 0x80)
+          value >>>= 7
+        }
+        out.push(value)
+        return out
+      }
+      const url = new TextEncoder().encode(
+        `type.googleapis.com/arrow.flight.protocol.sql.${typeName}`
+      )
+      return new Uint8Array([
+        0x0a,
+        ...varint(url.length),
+        ...url,
+        0x12,
+        ...varint(data.length),
+        ...data
+      ])
+    }
+
+    const MALFORMED = new Uint8Array([0x0a, 0xfa, 0xff, 0xff, 0xff, 0x0f])
+
+    const withActionBody = (body: Uint8Array): FlightSqlClient =>
+      new FlightSqlClient(
+        createMockFlightClient({
+          doAction: vi.fn().mockReturnValue(asyncIterable([{ body }]))
+        })
+      )
+
+    it("encodes a query command exactly as before", async () => {
+      const mockGetFlightInfo = vi.fn().mockResolvedValue({ endpoint: [] })
+      const client = new FlightSqlClient(
+        createMockFlightClient({ getFlightInfo: mockGetFlightInfo })
+      )
+
+      await client.getQueryInfo("SELECT 1")
+
+      const sent = (mockGetFlightInfo.mock.calls[0]?.[0] as { cmd: Uint8Array }).cmd
+      const expected = legacyPackAny(
+        "CommandStatementQuery",
+        toBinary(
+          CommandStatementQuerySchema,
+          create(CommandStatementQuerySchema, { query: "SELECT 1" })
+        )
+      )
+      expect(sent).toEqual(expected)
+    })
+
+    it("encodes an action request exactly as before", async () => {
+      const mockDoAction = vi
+        .fn()
+        .mockReturnValue(asyncIterable([createMockPreparedStatementResponse()]))
+      const client = new FlightSqlClient(createMockFlightClient({ doAction: mockDoAction }))
+
+      await client.prepare("SELECT 1")
+
+      const sent = (mockDoAction.mock.calls[0]?.[0] as { body: Uint8Array }).body
+      const expected = legacyPackAny(
+        "ActionCreatePreparedStatementRequest",
+        toBinary(
+          ActionCreatePreparedStatementRequestSchema,
+          create(ActionCreatePreparedStatementRequestSchema, { query: "SELECT 1" })
+        )
+      )
+      expect(sent).toEqual(expected)
+    })
+
+    it("encodes an empty action request as the same Any as before", async () => {
+      const mockDoAction = vi.fn().mockReturnValue(asyncIterable([createMockTransactionResponse()]))
+      const client = new FlightSqlClient(createMockFlightClient({ doAction: mockDoAction }))
+
+      await client.beginTransaction()
+
+      // The old encoder wrote an empty value field; protobuf omits it, and both decode alike.
+      const sent = (mockDoAction.mock.calls[0]?.[0] as { body: Uint8Array }).body
+      const legacy = legacyPackAny("ActionBeginTransactionRequest", new Uint8Array())
+      expect(fromBinary(AnySchema, sent)).toEqual(fromBinary(AnySchema, legacy))
+    })
+
+    it("rejects a malformed prepare result with FlightDecodeError", async () => {
+      await expect(withActionBody(MALFORMED).prepare("SELECT 1")).rejects.toBeInstanceOf(
+        FlightDecodeError
+      )
+    })
+
+    it("rejects a malformed beginTransaction result with FlightDecodeError", async () => {
+      await expect(withActionBody(MALFORMED).beginTransaction()).rejects.toBeInstanceOf(
+        FlightDecodeError
+      )
+    })
+
+    it("rejects a result Any that holds another message type", async () => {
+      const body = toBinary(
+        AnySchema,
+        anyPack(
+          ActionBeginTransactionResultSchema,
+          create(ActionBeginTransactionResultSchema, { transactionId: new Uint8Array([1]) })
+        )
+      )
+
+      const error = await withActionBody(body)
+        .prepare("SELECT 1")
+        .catch((e: unknown) => e)
+
+      expect(error).toBeInstanceOf(FlightDecodeError)
+      expect((error as Error).message).toBe(
+        'expected a arrow.flight.protocol.sql.ActionCreatePreparedStatementResult result, got "type.googleapis.com/arrow.flight.protocol.sql.ActionBeginTransactionResult"'
+      )
+    })
+
+    it("terminates on arbitrary bytes and throws only FlightDecodeError", async () => {
+      await fc.assert(
+        fc.asyncProperty(fc.uint8Array({ maxLength: 64 }), async (bytes) => {
+          const outcome = await withActionBody(bytes)
+            .beginTransaction()
+            .then(
+              () => "ok",
+              (e: unknown) => e
+            )
+          return outcome === "ok" || outcome instanceof FlightDecodeError
+        }),
+        { numRuns: 500 }
       )
     })
   })
