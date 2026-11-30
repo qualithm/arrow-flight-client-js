@@ -3,7 +3,6 @@
 .env*
 .eslint*
 .github/
-.githooks/
 .gitignore
 .prettier*
 .vscode/
