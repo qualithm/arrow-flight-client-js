@@ -1,4 +1,11 @@
-import { create, fromBinary, toBinary } from "@bufbuild/protobuf"
+import {
+  create,
+  type DescMessage,
+  fromBinary,
+  type MessageShape,
+  toBinary
+} from "@bufbuild/protobuf"
+import { anyPack, AnySchema, anyUnpack } from "@bufbuild/protobuf/wkt"
 import type { RecordBatch, Table, TypeMap } from "apache-arrow"
 
 import type { FlightData, FlightInfo } from "../gen/arrow/flight/Flight_pb.js"
@@ -24,7 +31,7 @@ import {
   type DoPutUpdateResult,
   DoPutUpdateResultSchema
 } from "../gen/arrow/flight/FlightSql_pb.js"
-import { FlightError } from "./errors.js"
+import { FlightDecodeError, FlightError } from "./errors.js"
 import { FlightClient } from "./flight-client.js"
 import {
   decodeFlightDataStream,
@@ -44,131 +51,45 @@ const FLIGHT_SQL_ACTIONS = {
 } as const
 
 /**
- * Flight SQL type URL prefix for protobuf Any encoding.
- */
-const TYPE_URL_PREFIX = "type.googleapis.com/arrow.flight.protocol.sql"
-
-/**
- * Encodes a Flight SQL command as a protobuf Any message.
+ * Encodes a Flight SQL command or action request as a protobuf Any, the envelope the server
+ * dispatches on.
  *
- * Flight SQL commands must be wrapped in an Any message with a type_url
- * that identifies the command type. The server uses this to dispatch
- * to the correct handler.
- *
- * @param typeName - The command type name (e.g., "CommandStatementQuery")
- * @param data - The serialised command bytes
- * @returns The encoded Any message as Uint8Array
+ * @param schema - The message's schema
+ * @param message - The message to wrap
+ * @returns The encoded Any
  */
-function packAny(typeName: string, data: Uint8Array): Uint8Array {
-  const typeUrl = `${TYPE_URL_PREFIX}.${typeName}`
-  const typeUrlBytes = new TextEncoder().encode(typeUrl)
-  const typeUrlLen = typeUrlBytes.length
-  const dataLen = data.length
-
-  // Calculate varint sizes
-  const typeUrlVarIntSize = varIntSize(typeUrlLen)
-  const dataVarIntSize = varIntSize(dataLen)
-
-  // Total size: 1 (tag) + varint + typeUrl + 1 (tag) + varint + data
-  const totalSize = 1 + typeUrlVarIntSize + typeUrlLen + 1 + dataVarIntSize + dataLen
-  const buffer = new Uint8Array(totalSize)
-
-  let offset = 0
-
-  // Field 1: type_url (tag = 0x0a = field 1, wire type 2)
-  buffer[offset++] = 0x0a
-  offset = writeVarInt(buffer, offset, typeUrlLen)
-  buffer.set(typeUrlBytes, offset)
-  offset += typeUrlLen
-
-  // Field 2: value (tag = 0x12 = field 2, wire type 2)
-  buffer[offset++] = 0x12
-  offset = writeVarInt(buffer, offset, dataLen)
-  buffer.set(data, offset)
-
-  return buffer
+function packMessage<Desc extends DescMessage>(
+  schema: Desc,
+  message: MessageShape<Desc>
+): Uint8Array {
+  return toBinary(AnySchema, anyPack(schema, message))
 }
 
 /**
- * Calculates the size of a varint encoding.
- */
-function varIntSize(value: number): number {
-  let size = 1
-  while (value >= 0x80) {
-    value >>>= 7
-    size++
-  }
-  return size
-}
-
-/**
- * Writes a varint to a Uint8Array.
- */
-function writeVarInt(buffer: Uint8Array, offset: number, value: number): number {
-  while (value >= 0x80) {
-    buffer[offset++] = (value & 0x7f) | 0x80
-    value >>>= 7
-  }
-  buffer[offset++] = value
-  return offset
-}
-
-/**
- * Reads a varint from a Uint8Array.
- * Returns [value, newOffset].
- */
-function readVarInt(buffer: Uint8Array, offset: number): [number, number] {
-  let value = 0
-  let shift = 0
-  while (offset < buffer.length) {
-    const byte = buffer[offset++]
-    value |= (byte & 0x7f) << shift
-    if ((byte & 0x80) === 0) {
-      break
-    }
-    shift += 7
-  }
-  return [value, offset]
-}
-
-/**
- * Unpacks a protobuf Any message and returns the inner value.
+ * Decodes a server's protobuf Any and the message it must hold.
  *
- * The Any message format is:
- * - Field 1 (type_url): string
- * - Field 2 (value): bytes
- *
- * @param data - The Any-encoded message
- * @returns The inner value bytes
+ * @param schema - The message the Any must hold
+ * @param body - The encoded Any
+ * @returns The unpacked message
+ * @throws {FlightDecodeError} When the body is not an Any, or holds another message type
  */
-function unpackAny(data: Uint8Array): Uint8Array {
-  let offset = 0
-
-  while (offset < data.length) {
-    const tag = data[offset++]
-    const fieldNumber = tag >>> 3
-    const wireType = tag & 0x07
-
-    if (wireType === 2) {
-      // Length-delimited field
-      const [length, newOffset] = readVarInt(data, offset)
-      offset = newOffset
-
-      if (fieldNumber === 2) {
-        // This is the value field - return it
-        return data.slice(offset, offset + length)
-      }
-
-      // Skip this field (e.g., type_url)
-      offset += length
-    } else {
-      // Unknown wire type - shouldn't happen for Any
-      break
-    }
+function unpackMessage<Desc extends DescMessage>(
+  schema: Desc,
+  body: Uint8Array
+): MessageShape<Desc> {
+  let message: MessageShape<Desc> | undefined
+  let typeUrl: string
+  try {
+    const any = fromBinary(AnySchema, body)
+    ;({ typeUrl } = any)
+    message = anyUnpack(any, schema)
+  } catch (error) {
+    throw new FlightDecodeError(`failed to decode ${schema.typeName} result`, error)
   }
-
-  // No value field found - return original data (not wrapped in Any)
-  return data
+  if (message === undefined) {
+    throw new FlightDecodeError(`expected a ${schema.typeName} result, got "${typeUrl}"`)
+  }
+  return message
 }
 
 /**
@@ -389,10 +310,7 @@ export class FlightSqlClient {
     })
 
     // Serialize command to bytes (wrapped in protobuf Any)
-    const cmdBytes = packAny(
-      "CommandStatementQuery",
-      toBinary(CommandStatementQuerySchema, command)
-    )
+    const cmdBytes = packMessage(CommandStatementQuerySchema, command)
 
     // Get flight info for the query
     const descriptor: FlightDescriptorInput = { type: "cmd", cmd: cmdBytes }
@@ -426,10 +344,7 @@ export class FlightSqlClient {
       query,
       transactionId: options?.transactionId
     })
-    const cmdBytes = packAny(
-      "CommandStatementQuery",
-      toBinary(CommandStatementQuerySchema, command)
-    )
+    const cmdBytes = packMessage(CommandStatementQuerySchema, command)
     return this.#flight.getFlightInfo({ type: "cmd", cmd: cmdBytes })
   }
 
@@ -455,10 +370,7 @@ export class FlightSqlClient {
       transactionId: options?.transactionId
     })
 
-    const cmdBytes = packAny(
-      "CommandStatementUpdate",
-      toBinary(CommandStatementUpdateSchema, command)
-    )
+    const cmdBytes = packMessage(CommandStatementUpdateSchema, command)
 
     // For updates, we use DoPut with the command as descriptor
 
@@ -512,17 +424,14 @@ export class FlightSqlClient {
       transactionId
     })
 
-    const requestBytes = packAny(
-      "ActionCreatePreparedStatementRequest",
-      toBinary(ActionCreatePreparedStatementRequestSchema, request)
-    )
+    const requestBytes = packMessage(ActionCreatePreparedStatementRequestSchema, request)
 
     let result: ActionCreatePreparedStatementResult | undefined
     for await (const response of this.#flight.doAction({
       type: FLIGHT_SQL_ACTIONS.CREATE_PREPARED_STATEMENT,
       body: requestBytes
     })) {
-      result = fromBinary(ActionCreatePreparedStatementResultSchema, unpackAny(response.body))
+      result = unpackMessage(ActionCreatePreparedStatementResultSchema, response.body)
       break
     }
 
@@ -561,10 +470,7 @@ export class FlightSqlClient {
       preparedStatementHandle: statement.handle
     })
 
-    const cmdBytes = packAny(
-      "CommandPreparedStatementQuery",
-      toBinary(CommandPreparedStatementQuerySchema, command)
-    )
+    const cmdBytes = packMessage(CommandPreparedStatementQuerySchema, command)
     const flightInfo = await this.#flight.getFlightInfo({ type: "cmd", cmd: cmdBytes })
 
     for (const endpoint of flightInfo.endpoint) {
@@ -592,10 +498,7 @@ export class FlightSqlClient {
       preparedStatementHandle: statement.handle
     })
 
-    const cmdBytes = packAny(
-      "CommandPreparedStatementUpdate",
-      toBinary(CommandPreparedStatementUpdateSchema, command)
-    )
+    const cmdBytes = packMessage(CommandPreparedStatementUpdateSchema, command)
 
     // If parameters provided, send them via DoPut
     // Otherwise send empty stream
@@ -659,10 +562,7 @@ export class FlightSqlClient {
       preparedStatementHandle: statement.handle
     })
 
-    const requestBytes = packAny(
-      "ActionClosePreparedStatementRequest",
-      toBinary(ActionClosePreparedStatementRequestSchema, request)
-    )
+    const requestBytes = packMessage(ActionClosePreparedStatementRequestSchema, request)
 
     // Fire and forget - no response expected
     for await (const _ of this.#flight.doAction({
@@ -695,17 +595,14 @@ export class FlightSqlClient {
    */
   async beginTransaction(): Promise<Transaction> {
     const request = create(ActionBeginTransactionRequestSchema, {})
-    const requestBytes = packAny(
-      "ActionBeginTransactionRequest",
-      toBinary(ActionBeginTransactionRequestSchema, request)
-    )
+    const requestBytes = packMessage(ActionBeginTransactionRequestSchema, request)
 
     let result: ActionBeginTransactionResult | undefined
     for await (const response of this.#flight.doAction({
       type: FLIGHT_SQL_ACTIONS.BEGIN_TRANSACTION,
       body: requestBytes
     })) {
-      result = fromBinary(ActionBeginTransactionResultSchema, unpackAny(response.body))
+      result = unpackMessage(ActionBeginTransactionResultSchema, response.body)
       break
     }
 
@@ -753,7 +650,7 @@ export class FlightSqlClient {
    */
   async getCatalogs<T extends TypeMap = TypeMap>(): Promise<Table<T>> {
     const command = create(CommandGetCatalogsSchema, {})
-    const cmdBytes = packAny("CommandGetCatalogs", toBinary(CommandGetCatalogsSchema, command))
+    const cmdBytes = packMessage(CommandGetCatalogsSchema, command)
     return this.#executeMetadataQuery<T>(cmdBytes)
   }
 
@@ -778,7 +675,7 @@ export class FlightSqlClient {
       catalog: options?.catalog,
       dbSchemaFilterPattern: options?.dbSchemaFilterPattern
     })
-    const cmdBytes = packAny("CommandGetDbSchemas", toBinary(CommandGetDbSchemasSchema, command))
+    const cmdBytes = packMessage(CommandGetDbSchemasSchema, command)
     return this.#executeMetadataQuery<T>(cmdBytes)
   }
 
@@ -812,7 +709,7 @@ export class FlightSqlClient {
       tableTypes: options?.tableTypes ?? [],
       includeSchema: options?.includeSchema ?? false
     })
-    const cmdBytes = packAny("CommandGetTables", toBinary(CommandGetTablesSchema, command))
+    const cmdBytes = packMessage(CommandGetTablesSchema, command)
     return this.#executeMetadataQuery<T>(cmdBytes)
   }
 
@@ -829,7 +726,7 @@ export class FlightSqlClient {
    */
   async getTableTypes<T extends TypeMap = TypeMap>(): Promise<Table<T>> {
     const command = create(CommandGetTableTypesSchema, {})
-    const cmdBytes = packAny("CommandGetTableTypes", toBinary(CommandGetTableTypesSchema, command))
+    const cmdBytes = packMessage(CommandGetTableTypesSchema, command)
     return this.#executeMetadataQuery<T>(cmdBytes)
   }
 
@@ -859,10 +756,7 @@ export class FlightSqlClient {
       catalog: options?.catalog,
       dbSchema: options?.dbSchema
     })
-    const cmdBytes = packAny(
-      "CommandGetPrimaryKeys",
-      toBinary(CommandGetPrimaryKeysSchema, command)
-    )
+    const cmdBytes = packMessage(CommandGetPrimaryKeysSchema, command)
     return this.#executeMetadataQuery<T>(cmdBytes)
   }
 
@@ -908,10 +802,7 @@ export class FlightSqlClient {
       action
     })
 
-    const requestBytes = packAny(
-      "ActionEndTransactionRequest",
-      toBinary(ActionEndTransactionRequestSchema, request)
-    )
+    const requestBytes = packMessage(ActionEndTransactionRequestSchema, request)
 
     for await (const _ of this.#flight.doAction({
       type: FLIGHT_SQL_ACTIONS.END_TRANSACTION,
