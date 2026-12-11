@@ -436,22 +436,30 @@ export class FlightClient {
     return nodeOptions
   }
 
-  /** Returns headers for requests, including auth token if authenticated. */
+  /** Returns headers for requests, with the authorization value resolved for this call. */
   #getRequestHeaders({ includeSessionToken = true } = {}): Record<string, string> {
     const headers: Record<string, string> = { ...this.#options.headers }
 
-    // A provider-resolved bearer token supersedes the one baked in at construction
-    const auth = this.#currentAuth
-    if (auth?.type === "bearer" && auth.token !== "") {
-      headers.Authorization = `Bearer ${auth.token}`
+    const token = this.#requestToken(includeSessionToken)
+    if (token === undefined) {
+      return headers
     }
 
-    // Add auth token if authenticated via handshake
+    // Header names are case-insensitive; a second key of another case would be joined into one value
+    const rest = Object.entries(headers).filter(([name]) => name.toLowerCase() !== "authorization")
+    return { ...Object.fromEntries(rest), Authorization: `Bearer ${token}` }
+  }
+
+  /** The bearer token for a request: the handshake session token, else the credentials in force. */
+  #requestToken(includeSessionToken: boolean): string | undefined {
     if (includeSessionToken && this.#authToken !== undefined && this.#authToken !== "") {
-      headers.Authorization = `Bearer ${this.#authToken}`
+      return this.#authToken
     }
-
-    return headers
+    const auth = this.#effectiveAuth()
+    if (auth?.type === "bearer" && auth.token !== "") {
+      return auth.token
+    }
+    return undefined
   }
 
   /** The credentials in force: provider-resolved if available, else static config. */

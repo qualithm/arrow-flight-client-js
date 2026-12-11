@@ -745,6 +745,46 @@ describe("FlightClient", () => {
       )
     })
 
+    it("sends a single authorization value over a lowercase caller header", async () => {
+      const tokenBytes = new TextEncoder().encode("session-token")
+      mockHandshake.mockReturnValue(asyncIterable([{ protocolVersion: 0n, payload: tokenBytes }]))
+      mockGetFlightInfo.mockResolvedValue({ flightDescriptor: {} })
+
+      const client = new FlightClient({
+        url: "http://localhost:8815",
+        headers: { authorization: "Bearer static", "X-Custom": "value" },
+        auth: { type: "basic", credentials: { username: "user", password: "pass" } }
+      })
+
+      await client.handshake()
+      await client.getFlightInfo({ type: "path", path: ["test"] })
+
+      const { headers } = mockGetFlightInfo.mock.calls[0]?.[1] as {
+        headers: Record<string, string>
+      }
+      const authValues = Object.entries(headers)
+        .filter(([name]) => name.toLowerCase() === "authorization")
+        .map(([, value]) => value)
+      expect(authValues).toEqual(["Bearer session-token"])
+      expect(headers["X-Custom"]).toBe("value")
+    })
+
+    it("keeps a caller authorization header when no credential applies", async () => {
+      mockGetFlightInfo.mockResolvedValue({ flightDescriptor: {} })
+
+      const client = new FlightClient({
+        url: "http://localhost:8815",
+        headers: { authorization: "Custom scheme" }
+      })
+
+      await client.getFlightInfo({ type: "path", path: ["test"] })
+
+      expect(mockGetFlightInfo).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ headers: { authorization: "Custom scheme" } })
+      )
+    })
+
     it("preserves custom headers alongside auth", async () => {
       mockGetFlightInfo.mockResolvedValue({ flightDescriptor: {} })
 
@@ -1023,6 +1063,50 @@ describe("FlightClient", () => {
         mockHandshake.mock.calls[1]?.[1] as { headers: Record<string, string> }
       ).headers
       expect(refreshHeaders.Authorization).toBeUndefined()
+    })
+
+    it("sends no static bearer token once the provider resolves to none", async () => {
+      mockGetFlightInfo.mockResolvedValue({ flightDescriptor: {} })
+      mockHandshake.mockReturnValue(
+        asyncIterable([{ protocolVersion: 0n, payload: new TextEncoder().encode("session") }])
+      )
+
+      const client = new FlightClient({
+        url: "http://localhost:8815",
+        auth: { type: "bearer", token: "T0" },
+        authProvider: () => ({ type: "none" })
+      })
+      await client.getFlightInfo({ type: "path", path: ["t"] })
+      await client.handshake(new Uint8Array([1]))
+
+      expect(authHeaderOf(mockGetFlightInfo, 0)).toBeUndefined()
+      const handshakeHeaders = (
+        mockHandshake.mock.calls[0]?.[1] as { headers: Record<string, string> }
+      ).headers
+      expect(Object.values(handshakeHeaders)).not.toContain("Bearer T0")
+    })
+
+    it("sends no static bearer token once the provider resolves to basic", async () => {
+      mockGetFlightInfo.mockResolvedValue({ flightDescriptor: {} })
+      mockHandshake.mockReturnValue(
+        asyncIterable([{ protocolVersion: 0n, payload: new TextEncoder().encode("session") }])
+      )
+
+      const client = new FlightClient({
+        url: "http://localhost:8815",
+        auth: { type: "bearer", token: "T0" },
+        authProvider: () => ({
+          type: "basic",
+          credentials: { username: "u", password: "p" }
+        })
+      })
+      await client.getFlightInfo({ type: "path", path: ["t"] })
+
+      const handshakeHeaders = (
+        mockHandshake.mock.calls[0]?.[1] as { headers: Record<string, string> }
+      ).headers
+      expect(Object.values(handshakeHeaders)).not.toContain("Bearer T0")
+      expect(authHeaderOf(mockGetFlightInfo, 0)).toBe("Bearer session")
     })
 
     it("retries exactly once, then surfaces the rejection", async () => {
