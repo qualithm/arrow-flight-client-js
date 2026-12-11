@@ -130,6 +130,10 @@ export type FlightClientOptions = {
   /**
    * TLS options for mTLS authentication.
    * Passed to the underlying Node.js HTTP/2 client.
+   *
+   * Requires an `https://` `url`: the client constructor throws a `FlightError`
+   * otherwise, since an `http://` URL would ignore these options and send
+   * credentials in plaintext.
    */
   tls?: TlsOptions
 

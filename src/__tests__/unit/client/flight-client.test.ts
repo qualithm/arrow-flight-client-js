@@ -938,6 +938,227 @@ describe("FlightClient", () => {
         })
       )
     })
+
+    it("refuses tls options on an http url", () => {
+      expect(
+        () => new FlightClient({ url: "http://flight.example.com", tls: { ca: "ca-data" } })
+      ).toThrow(FlightError)
+      expect(mockCreateGrpcTransport).not.toHaveBeenCalled()
+    })
+
+    it("refuses tls options on a url with no scheme", () => {
+      expect(() => new FlightClient({ url: "flight.example.com:8815", tls: {} })).toThrow(
+        "tls options require an https:// url"
+      )
+    })
+
+    it("accepts an https url in any case", () => {
+      expect(
+        () => new FlightClient({ url: "HTTPS://flight.example.com", tls: { ca: "ca-data" } })
+      ).not.toThrow()
+    })
+
+    it("accepts an http url without tls options", () => {
+      expect(() => new FlightClient({ url: "http://flight.example.com" })).not.toThrow()
+    })
+  })
+
+  describe("authProvider failures", () => {
+    const missingFile = (): Error => new Error("ENOENT: no such file or directory")
+
+    async function drain(stream: AsyncIterable<unknown>): Promise<void> {
+      for await (const _ of stream) {
+        // drain
+      }
+    }
+
+    async function rejectionOf(run: () => Promise<unknown>): Promise<unknown> {
+      try {
+        await run()
+      } catch (error) {
+        return error
+      }
+      throw new Error("expected a rejection")
+    }
+
+    it("wraps a provider rejection on a unary call", async () => {
+      const cause = missingFile()
+      const client = new FlightClient({
+        url: "http://localhost:8815",
+        authProvider: async () => Promise.reject(cause)
+      })
+
+      const error = await rejectionOf(async () =>
+        client.getFlightInfo({ type: "path", path: ["t"] })
+      )
+
+      expect(FlightAuthError.isError(error)).toBe(true)
+      expect((error as FlightAuthError).message).toBe(
+        "getFlightInfo failed: credential provider failed"
+      )
+      expect((error as FlightAuthError).cause).toBe(cause)
+      expect(mockGetFlightInfo).not.toHaveBeenCalled()
+    })
+
+    it("wraps a provider that throws synchronously", async () => {
+      const cause = missingFile()
+      const client = new FlightClient({
+        url: "http://localhost:8815",
+        authProvider: () => {
+          throw cause
+        }
+      })
+
+      const error = await rejectionOf(async () => client.getSchema({ type: "path", path: ["t"] }))
+
+      expect(FlightAuthError.isError(error)).toBe(true)
+      expect((error as FlightAuthError).message).toBe(
+        "getSchema failed: credential provider failed"
+      )
+      expect((error as FlightAuthError).cause).toBe(cause)
+    })
+
+    it("wraps a provider rejection on a streaming call", async () => {
+      const cause = missingFile()
+      const client = new FlightClient({
+        url: "http://localhost:8815",
+        authProvider: async () => Promise.reject(cause)
+      })
+
+      const error = await rejectionOf(async () => drain(client.listFlights()))
+
+      expect(FlightAuthError.isError(error)).toBe(true)
+      expect((error as FlightAuthError).message).toBe(
+        "listFlights failed: credential provider failed"
+      )
+      expect((error as FlightAuthError).cause).toBe(cause)
+      expect(mockListFlights).not.toHaveBeenCalled()
+    })
+
+    it("wraps a provider rejection on doPut", async () => {
+      const cause = missingFile()
+      const client = new FlightClient({
+        url: "http://localhost:8815",
+        authProvider: async () => Promise.reject(cause)
+      })
+
+      const error = await rejectionOf(async () => drain(client.doPut(asyncIterable([]))))
+
+      expect((error as FlightAuthError).message).toBe("doPut failed: credential provider failed")
+      expect((error as FlightAuthError).cause).toBe(cause)
+    })
+
+    it("wraps a provider rejection on authenticate", async () => {
+      const cause = missingFile()
+      const client = new FlightClient({
+        url: "http://localhost:8815",
+        authProvider: async () => Promise.reject(cause)
+      })
+
+      const error = await rejectionOf(async () => client.authenticate())
+
+      expect((error as FlightAuthError).message).toBe(
+        "authenticate failed: credential provider failed"
+      )
+      expect((error as FlightAuthError).cause).toBe(cause)
+    })
+
+    it("wraps a provider rejection on the unary re-auth path", async () => {
+      const cause = missingFile()
+      const provider = vi
+        .fn()
+        .mockResolvedValueOnce({ type: "bearer", token: "stale" })
+        .mockRejectedValueOnce(cause)
+      mockGetFlightInfo.mockRejectedValue(new ConnectError("token expired", Code.Unauthenticated))
+
+      const client = new FlightClient({ url: "http://localhost:8815", authProvider: provider })
+      const error = await rejectionOf(async () =>
+        client.getFlightInfo({ type: "path", path: ["t"] })
+      )
+
+      expect(FlightAuthError.isError(error)).toBe(true)
+      expect((error as FlightAuthError).message).toBe(
+        "getFlightInfo failed: credential provider failed"
+      )
+      expect((error as FlightAuthError).cause).toBe(cause)
+      expect(mockGetFlightInfo).toHaveBeenCalledTimes(1)
+    })
+
+    it("wraps a provider rejection on the streaming re-auth path", async () => {
+      const cause = missingFile()
+      const provider = vi
+        .fn()
+        .mockResolvedValueOnce({ type: "bearer", token: "stale" })
+        .mockRejectedValueOnce(cause)
+      mockDoGet.mockImplementation(() => {
+        throw new ConnectError("token expired", Code.Unauthenticated)
+      })
+
+      const client = new FlightClient({ url: "http://localhost:8815", authProvider: provider })
+      const error = await rejectionOf(async () =>
+        drain(client.doGet({ ticket: new Uint8Array([1]) }))
+      )
+
+      expect(FlightAuthError.isError(error)).toBe(true)
+      expect((error as FlightAuthError).message).toBe("doGet failed: credential provider failed")
+      expect((error as FlightAuthError).cause).toBe(cause)
+      expect(mockDoGet).toHaveBeenCalledTimes(1)
+    })
+
+    it("names each caller's operation when a failed refresh is shared", async () => {
+      let rejectProvider: (error: Error) => void = () => undefined
+      const cause = missingFile()
+      const provider = vi.fn(
+        async () =>
+          new Promise<never>((_, reject) => {
+            rejectProvider = reject
+          })
+      )
+      const client = new FlightClient({ url: "http://localhost:8815", authProvider: provider })
+
+      const unary = rejectionOf(async () => client.getFlightInfo({ type: "path", path: ["t"] }))
+      const stream = rejectionOf(async () => drain(client.listActions()))
+      await vi.waitFor(() => {
+        expect(provider).toHaveBeenCalledTimes(1)
+      })
+      rejectProvider(cause)
+
+      expect(((await unary) as FlightAuthError).message).toBe(
+        "getFlightInfo failed: credential provider failed"
+      )
+      expect(((await stream) as FlightAuthError).message).toBe(
+        "listActions failed: credential provider failed"
+      )
+    })
+
+    it("passes a handshake failure through unchanged", async () => {
+      mockHandshake.mockReturnValue(asyncIterable([]))
+      const client = new FlightClient({
+        url: "http://localhost:8815",
+        authProvider: () => ({ type: "basic", credentials: { username: "u", password: "p" } })
+      })
+
+      await expect(client.getFlightInfo({ type: "path", path: ["t"] })).rejects.toThrow(
+        "handshake failed: no response from server"
+      )
+    })
+
+    it("recovers once the provider resolves again", async () => {
+      const provider = vi
+        .fn()
+        .mockRejectedValueOnce(missingFile())
+        .mockResolvedValue({ type: "bearer", token: "fresh" })
+      mockGetFlightInfo.mockResolvedValue({ flightDescriptor: {} })
+
+      const client = new FlightClient({ url: "http://localhost:8815", authProvider: provider })
+
+      await expect(client.getFlightInfo({ type: "path", path: ["t"] })).rejects.toThrow(
+        FlightAuthError
+      )
+      await expect(client.getFlightInfo({ type: "path", path: ["t"] })).resolves.toEqual({
+        flightDescriptor: {}
+      })
+    })
   })
 
   describe("authProvider", () => {
