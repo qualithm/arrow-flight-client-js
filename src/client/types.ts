@@ -97,6 +97,8 @@ export type FlightClientOptions = {
   /**
    * Optional headers to include with every request.
    * Useful for custom metadata. For authentication, prefer using the `auth` option.
+   * When the client sends a bearer or session token, it replaces any
+   * `authorization` header here, whatever its case.
    */
   headers?: Record<string, string>
 
@@ -118,8 +120,10 @@ export type FlightClientOptions = {
    * Resolves credentials on demand, for credentials that rotate during the
    * lifetime of the client.
    *
-   * Takes precedence over `auth`, which is otherwise unaffected. When both are
-   * set, `auth` is ignored once the provider has resolved.
+   * Takes precedence over `auth`. The provider resolves before the first call,
+   * and from then on only its credentials are sent: a bearer token in `auth`
+   * is not sent on any call or Handshake, even when the provider resolves to
+   * `none` or basic auth.
    */
   authProvider?: AuthProvider
 
@@ -151,18 +155,9 @@ export const DEFAULT_TIMEOUT_MS = 30_000
  * Applies default values to client options.
  */
 export function resolveOptions(options: FlightClientOptions): ResolvedFlightClientOptions {
-  // Build headers, adding Bearer token if auth type is bearer
-  let headers = options.headers ? { ...options.headers } : undefined
-  if (options.auth?.type === "bearer") {
-    headers = {
-      ...headers,
-      Authorization: `Bearer ${options.auth.token}`
-    }
-  }
-
   return {
     url: options.url,
-    headers,
+    headers: options.headers ? { ...options.headers } : undefined,
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     auth: options.auth,
     authProvider: options.authProvider,

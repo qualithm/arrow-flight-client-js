@@ -70,36 +70,24 @@ describe("resolveOptions", () => {
   })
 
   describe("bearer auth", () => {
-    it("adds Authorization header for bearer auth", () => {
+    it("keeps the bearer token out of the stored headers", () => {
       const result = resolveOptions({
         url: "https://example.com",
         auth: { type: "bearer", token: "my-token" }
       })
 
-      expect(result.headers).toEqual({ Authorization: "Bearer my-token" })
+      expect(result.headers).toBeUndefined()
+      expect(result.auth).toEqual({ type: "bearer", token: "my-token" })
     })
 
-    it("preserves existing headers with bearer auth", () => {
+    it("preserves existing headers unchanged with bearer auth", () => {
       const result = resolveOptions({
         url: "https://example.com",
         headers: { "X-Custom": "value" },
         auth: { type: "bearer", token: "my-token" }
       })
 
-      expect(result.headers).toEqual({
-        "X-Custom": "value",
-        Authorization: "Bearer my-token"
-      })
-    })
-
-    it("overrides existing Authorization header with bearer auth", () => {
-      const result = resolveOptions({
-        url: "https://example.com",
-        headers: { Authorization: "old-value" },
-        auth: { type: "bearer", token: "my-token" }
-      })
-
-      expect(result.headers?.Authorization).toBe("Bearer my-token")
+      expect(result.headers).toEqual({ "X-Custom": "value" })
     })
   })
 
