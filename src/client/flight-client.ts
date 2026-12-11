@@ -45,6 +45,13 @@ function connectCodeName(code: unknown): string {
   return String(code)
 }
 
+/** A rejection from `authProvider`, kept apart so each caller can name its own operation. */
+class CredentialProviderFailure extends Error {
+  constructor(cause: unknown) {
+    super("credential provider failed", { cause })
+  }
+}
+
 /**
  * Low-level Arrow Flight client for communicating with Flight servers.
  *
@@ -74,8 +81,17 @@ export class FlightClient {
   /** Coalesces concurrent refreshes so a burst of rejections triggers one handshake. */
   #refreshInFlight: Promise<string | undefined> | undefined
 
+  /**
+   * @param options - Client configuration
+   * @throws {FlightError} If `tls` is set and `url` is not an `https://` URL
+   */
   constructor(options: FlightClientOptions) {
     this.#options = resolveOptions(options)
+
+    // Over a cleartext URL the TLS options would be ignored and credentials sent in plaintext
+    if (this.#options.tls !== undefined && !/^https:\/\//i.test(this.#options.url)) {
+      throw new FlightError("tls options require an https:// url")
+    }
 
     // Build node options with TLS configuration if provided
     const nodeOptions = this.#buildNodeOptions()
@@ -199,12 +215,13 @@ export class FlightClient {
    * rather than waiting for the server to reject a call.
    *
    * @returns The authentication token (if applicable)
+   * @throws {FlightAuthError} If `authProvider` fails, with its error as `cause`
    */
   async authenticate(): Promise<string | undefined> {
     this.#assertOpen()
 
     if (this.#options.authProvider !== undefined) {
-      return this.#refreshAuth()
+      return this.#refreshAuth("authenticate")
     }
 
     if (this.#options.auth?.type === "basic") {
@@ -379,7 +396,7 @@ export class FlightClient {
     this.#assertOpen()
     // No re-auth retry here: the caller's stream has already been partly drained
     // by the time a rejection arrives, and it cannot be replayed.
-    await this.#ensureAuth()
+    await this.#ensureAuth("doPut")
     try {
       const stream = this.#client.doPut(data, {
         headers: this.#getRequestHeaders()
@@ -468,21 +485,32 @@ export class FlightClient {
   }
 
   /** Resolves credentials before the first request, so it isn't spent on a rejection. */
-  async #ensureAuth(): Promise<void> {
+  async #ensureAuth(operation: string): Promise<void> {
     if (this.#options.authProvider === undefined || this.#currentAuth !== undefined) {
       return
     }
-    await this.#refreshAuth()
+    await this.#refreshAuth(operation)
   }
 
-  /** Re-resolves credentials through the provider, coalescing concurrent callers. */
-  async #refreshAuth(): Promise<string | undefined> {
+  /**
+   * Re-resolves credentials through the provider, coalescing concurrent callers.
+   *
+   * @throws {FlightAuthError} If the provider fails, naming `operation`, with its error as `cause`
+   */
+  async #refreshAuth(operation: string): Promise<string | undefined> {
     if (this.#refreshInFlight === undefined) {
       this.#refreshInFlight = this.#resolveFromProvider().finally(() => {
         this.#refreshInFlight = undefined
       })
     }
-    return this.#refreshInFlight
+    try {
+      return await this.#refreshInFlight
+    } catch (error) {
+      if (error instanceof CredentialProviderFailure) {
+        throw new FlightAuthError(`${operation} failed: ${error.message}`, error.cause)
+      }
+      throw error
+    }
   }
 
   /** Calls the provider and applies the credentials it returns. */
@@ -492,7 +520,12 @@ export class FlightClient {
       return undefined
     }
 
-    const auth = await provider()
+    let auth: AuthOptions
+    try {
+      auth = await provider()
+    } catch (error) {
+      throw new CredentialProviderFailure(error)
+    }
     this.#currentAuth = auth
 
     // Requests sent while the handshake runs keep the previous session token;
@@ -519,7 +552,7 @@ export class FlightClient {
 
   /** Runs a unary call, retrying once with fresh credentials if the server rejects it. */
   async #withReauth<T>(operation: string, call: () => Promise<T>): Promise<T> {
-    await this.#ensureAuth()
+    await this.#ensureAuth(operation)
 
     try {
       return await call()
@@ -528,7 +561,7 @@ export class FlightClient {
       if (!this.#canReauth(wrapped)) {
         throw wrapped
       }
-      await this.#refreshAuth()
+      await this.#refreshAuth(operation)
     }
 
     try {
@@ -547,7 +580,7 @@ export class FlightClient {
    * opening messages twice.
    */
   async *#streamWithReauth<T>(operation: string, start: () => AsyncIterable<T>): AsyncIterable<T> {
-    await this.#ensureAuth()
+    await this.#ensureAuth(operation)
 
     let yielded = false
     try {
@@ -561,7 +594,7 @@ export class FlightClient {
       if (yielded || !this.#canReauth(wrapped)) {
         throw wrapped
       }
-      await this.#refreshAuth()
+      await this.#refreshAuth(operation)
     }
 
     try {

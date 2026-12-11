@@ -146,6 +146,9 @@ cannot be replayed, and any server stream that had already delivered a message b
 which would otherwise repeat its opening messages. Both surface `FlightAuthError` for the caller to
 retry.
 
+If the provider itself throws or rejects, the call fails with a `FlightAuthError` naming the
+operation, with the provider's error as its `cause`.
+
 #### mTLS
 
 ```ts
@@ -160,6 +163,9 @@ const client = createFlightClient({
   }
 })
 ```
+
+`tls` requires an `https://` URL; the client throws a `FlightError` on any other scheme rather than
+connect in cleartext.
 
 ### Arrow IPC Utilities
 
