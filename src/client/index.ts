@@ -18,6 +18,7 @@ export {
   FlightConnectionError,
   FlightDecodeError,
   FlightError,
+  FlightMessageSizeError,
   FlightServerError,
   FlightTimeoutError
 } from "./errors.js"
@@ -47,4 +48,5 @@ export type {
   ResolvedFlightClientOptions,
   TlsOptions
 } from "./types.js"
-export { DEFAULT_TIMEOUT_MS } from "./types.js"
+export { DEFAULT_READ_MAX_BYTES, DEFAULT_TIMEOUT_MS } from "./types.js"
+export type { Compression } from "@connectrpc/connect/protocol"

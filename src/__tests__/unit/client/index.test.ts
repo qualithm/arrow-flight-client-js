@@ -26,6 +26,7 @@ describe("client barrel exports", () => {
     expect(clientModule.FlightTimeoutError).toBeDefined()
     expect(clientModule.FlightServerError).toBeDefined()
     expect(clientModule.FlightCancelledError).toBeDefined()
+    expect(clientModule.FlightMessageSizeError).toBeDefined()
 
     // IPC utilities
     expect(clientModule.decodeFlightDataStream).toBeDefined()
@@ -41,5 +42,6 @@ describe("client barrel exports", () => {
 
     // Type-related constant exports
     expect(clientModule.DEFAULT_TIMEOUT_MS).toBe(30_000)
+    expect(clientModule.DEFAULT_READ_MAX_BYTES).toBe(64 * 1024 * 1024)
   })
 })

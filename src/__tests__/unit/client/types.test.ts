@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest"
 
-import { DEFAULT_TIMEOUT_MS, resolveOptions } from "../../../client/types.js"
+import {
+  DEFAULT_READ_MAX_BYTES,
+  DEFAULT_TIMEOUT_MS,
+  resolveOptions
+} from "../../../client/types.js"
 
 describe("DEFAULT_TIMEOUT_MS", () => {
   it("is 30 seconds", () => {
@@ -8,7 +12,33 @@ describe("DEFAULT_TIMEOUT_MS", () => {
   })
 })
 
+describe("DEFAULT_READ_MAX_BYTES", () => {
+  it("is 64 MiB", () => {
+    expect(DEFAULT_READ_MAX_BYTES).toBe(64 * 1024 * 1024)
+  })
+})
+
 describe("resolveOptions", () => {
+  it("applies the default read cap and leaves the other transport limits unset", () => {
+    const result = resolveOptions({ url: "https://example.com" })
+
+    expect(result.readMaxBytes).toBe(DEFAULT_READ_MAX_BYTES)
+    expect(result.writeMaxBytes).toBeUndefined()
+    expect(result.sendCompression).toBeUndefined()
+    expect(result.acceptCompression).toBeUndefined()
+  })
+
+  it("uses the provided message size limits", () => {
+    const result = resolveOptions({
+      url: "https://example.com",
+      readMaxBytes: 1024,
+      writeMaxBytes: 2048
+    })
+
+    expect(result.readMaxBytes).toBe(1024)
+    expect(result.writeMaxBytes).toBe(2048)
+  })
+
   it("returns url unchanged", () => {
     const result = resolveOptions({ url: "https://flight.example.com:8815" })
 
