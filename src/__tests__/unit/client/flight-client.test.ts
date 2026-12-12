@@ -4,8 +4,10 @@ import {
   FlightAuthError,
   FlightConnectionError,
   FlightError,
+  FlightMessageSizeError,
   FlightServerError
 } from "../../../client/errors.js"
+import type { Compression } from "../../../client/index.js"
 
 // Create mock implementations
 const mockGetFlightInfo = vi.fn()
@@ -960,6 +962,102 @@ describe("FlightClient", () => {
 
     it("accepts an http url without tls options", () => {
       expect(() => new FlightClient({ url: "http://flight.example.com" })).not.toThrow()
+    })
+  })
+
+  describe("message size and compression", () => {
+    const gzip: Compression = {
+      name: "gzip",
+      compress: async () => Promise.resolve(new Uint8Array()),
+      decompress: async () => Promise.resolve(new Uint8Array())
+    }
+
+    it("passes readMaxBytes, writeMaxBytes and the compression options to the transport", () => {
+      new FlightClient({
+        url: "https://flight.example.com",
+        readMaxBytes: 1024,
+        writeMaxBytes: 2048,
+        sendCompression: gzip,
+        acceptCompression: [gzip]
+      })
+
+      expect(mockCreateGrpcTransport).toHaveBeenCalledWith(
+        expect.objectContaining({
+          readMaxBytes: 1024,
+          writeMaxBytes: 2048,
+          sendCompression: gzip,
+          acceptCompression: [gzip]
+        })
+      )
+    })
+
+    it("caps reads at 64 MiB by default rather than the transport's 4 GiB", () => {
+      new FlightClient({ url: "https://flight.example.com" })
+
+      expect(mockCreateGrpcTransport).toHaveBeenCalledWith(
+        expect.objectContaining({ readMaxBytes: 64 * 1024 * 1024 })
+      )
+    })
+
+    it.each([
+      ["readMaxBytes", 0],
+      ["readMaxBytes", 1.5],
+      ["readMaxBytes", 0x1_0000_0000],
+      ["writeMaxBytes", -1],
+      ["writeMaxBytes", Number.NaN]
+    ])("refuses %s of %d", (name, value) => {
+      expect(() => new FlightClient({ url: "https://flight.example.com", [name]: value })).toThrow(
+        `${name} must be an integer from 1 to 4294967295`
+      )
+    })
+
+    it("maps the read limit error to FlightMessageSizeError naming the limit", async () => {
+      mockDoGet.mockImplementation(() => {
+        throw new ConnectError(
+          "message size 2097157 is larger than configured readMaxBytes 1048576",
+          Code.ResourceExhausted
+        )
+      })
+
+      const client = new FlightClient({ url: "http://localhost:8815", readMaxBytes: 1_048_576 })
+      const stream = client.doGet({ ticket: new Uint8Array([1]) })
+      const next = stream[Symbol.asyncIterator]().next()
+
+      await expect(next).rejects.toThrow(FlightMessageSizeError)
+      await expect(next).rejects.toMatchObject({
+        message:
+          "doGet failed: message size 2097157 is larger than configured readMaxBytes 1048576",
+        limit: "readMaxBytes",
+        limitBytes: 1_048_576
+      })
+    })
+
+    it("maps the write limit error to FlightMessageSizeError with the default limit", async () => {
+      mockDoPut.mockImplementation(() => {
+        throw new ConnectError(
+          "message size 5000000000 is larger than configured writeMaxBytes 4294967295",
+          Code.ResourceExhausted
+        )
+      })
+
+      const client = new FlightClient({ url: "http://localhost:8815" })
+      const next = client.doPut(asyncIterable([]))[Symbol.asyncIterator]().next()
+
+      await expect(next).rejects.toMatchObject({
+        name: "FlightMessageSizeError",
+        limit: "writeMaxBytes",
+        limitBytes: 0xffffffff
+      })
+    })
+
+    it("keeps a server's own resource_exhausted as FlightServerError", async () => {
+      mockGetFlightInfo.mockRejectedValue(new ConnectError("quota spent", Code.ResourceExhausted))
+
+      const client = new FlightClient({ url: "http://localhost:8815" })
+      const rejection = client.getFlightInfo({ type: "path", path: ["test"] })
+
+      await expect(rejection).rejects.toThrow(FlightServerError)
+      await expect(rejection).rejects.toMatchObject({ code: "resource_exhausted" })
     })
   })
 

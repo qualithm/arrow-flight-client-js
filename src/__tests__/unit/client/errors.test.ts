@@ -6,6 +6,7 @@ import {
   FlightConnectionError,
   FlightDecodeError,
   FlightError,
+  FlightMessageSizeError,
   FlightServerError,
   FlightTimeoutError
 } from "../../../client/errors.js"
@@ -272,5 +273,25 @@ describe("FlightDecodeError", () => {
     expect(FlightDecodeError.isError(error)).toBe(true)
     expect(FlightError.isError(error)).toBe(true)
     expect(FlightDecodeError.isError(new FlightError("other"))).toBe(false)
+  })
+})
+
+describe("FlightMessageSizeError", () => {
+  it("carries the limit it exceeded", () => {
+    const cause = new Error("root cause")
+    const error = new FlightMessageSizeError("too large", "readMaxBytes", 1024, cause)
+
+    expect(error.name).toBe("FlightMessageSizeError")
+    expect(error.limit).toBe("readMaxBytes")
+    expect(error.limitBytes).toBe(1024)
+    expect(error.cause).toBe(cause)
+    expect(error).toBeInstanceOf(FlightError)
+  })
+
+  it("isError tells it apart from other Flight errors", () => {
+    expect(
+      FlightMessageSizeError.isError(new FlightMessageSizeError("x", "writeMaxBytes", 1))
+    ).toBe(true)
+    expect(FlightMessageSizeError.isError(new FlightError("x"))).toBe(false)
   })
 })

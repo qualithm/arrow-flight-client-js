@@ -167,6 +167,31 @@ const client = createFlightClient({
 `tls` requires an `https://` URL; the client throws a `FlightError` on any other scheme rather than
 connect in cleartext.
 
+### Message Size and Compression
+
+Each message the server sends is checked against `readMaxBytes` before it is buffered, and again
+after decompression. A larger message fails the call with a `FlightMessageSizeError` whose `limit`
+and `limitBytes` name the limit.
+
+```ts
+import { compressionGzip } from "@connectrpc/connect-node"
+
+const client = createFlightClient({
+  url: "https://flight-server:50051",
+  readMaxBytes: 16 * 1024 * 1024,
+  sendCompression: compressionGzip
+})
+```
+
+| Option              | Default             | Effect                                           |
+| ------------------- | ------------------- | ------------------------------------------------ |
+| `readMaxBytes`      | `67108864` (64 MiB) | Largest single message accepted from the server  |
+| `writeMaxBytes`     | `4294967295`        | Largest single message sent to the server        |
+| `sendCompression`   | none (uncompressed) | Compression applied to request messages          |
+| `acceptCompression` | gzip and Brotli     | Response compression accepted; `[]` accepts none |
+
+Both limits take an integer from 1 to 4294967295 and apply per message, not per stream.
+
 ### Arrow IPC Utilities
 
 ```ts
@@ -202,6 +227,7 @@ import {
   FlightError,
   FlightConnectionError,
   FlightAuthError,
+  FlightMessageSizeError,
   FlightServerError,
   FlightTimeoutError
 } from "@qualithm/arrow-flight-client"
@@ -213,6 +239,8 @@ try {
     console.error("connection failed:", error.message)
   } else if (FlightAuthError.isError(error)) {
     console.error("authentication failed:", error.message)
+  } else if (FlightMessageSizeError.isError(error)) {
+    console.error(`message over ${error.limit} (${error.limitBytes} bytes):`, error.message)
   } else if (FlightServerError.isError(error)) {
     console.error("server error:", error.message)
   } else if (FlightTimeoutError.isError(error)) {

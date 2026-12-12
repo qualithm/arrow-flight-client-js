@@ -19,6 +19,7 @@ export {
   FlightConnectionError,
   FlightDecodeError,
   FlightError,
+  FlightMessageSizeError,
   FlightServerError,
   FlightTimeoutError
 } from "./client/index.js"
@@ -35,13 +36,14 @@ export {
 } from "./client/index.js"
 
 // Constants
-export { DEFAULT_TIMEOUT_MS } from "./client/index.js"
+export { DEFAULT_READ_MAX_BYTES, DEFAULT_TIMEOUT_MS } from "./client/index.js"
 
 // Client types
 export type {
   AuthOptions,
   AuthProvider,
   BasicAuthCredentials,
+  Compression,
   DecodedFlightData,
   ExecuteQueryOptions,
   ExecuteUpdateOptions,
