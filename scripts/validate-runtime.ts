@@ -2,21 +2,88 @@
 /**
  * Cross-runtime validation script.
  *
- * Tests that the library can be imported and used correctly across
- * different JavaScript runtimes (Bun, Node.js, Deno).
+ * Packs the build with `npm pack`, installs the tarball into a temporary
+ * project with every runtime dependency pinned to its bun.lock version, and
+ * imports `@qualithm/arrow-flight-client` and its `./testing` subpath by name
+ * in Bun, Node.js and Deno. Deno resolves only from that project's
+ * node_modules, never from the registry.
  *
- * Run with: bun run scripts/validate-runtime.ts
+ * Run after `bun run build` with: bun run scripts/validate-runtime.ts
  */
 
 import { spawn } from "node:child_process"
-import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
+// ── Package and lockfile ──────────────────────────────────────────────
+
+type PackageJson = {
+  name: string
+  dependencies?: Record<string, string>
+  peerDependencies?: Record<string, string>
+}
+
+type LockEntry = [string, string, { dependencies?: Record<string, string> }?, ...unknown[]]
+
+type BunLock = { packages: Record<string, LockEntry> }
+
+/** Splits a bun.lock `name@version` identifier. */
+function parseIdent(ident: string): { name: string; version: string } {
+  const at = ident.lastIndexOf("@")
+  return { name: ident.slice(0, at), version: ident.slice(at + 1) }
+}
+
+/**
+ * Collects the hoisted bun.lock version of every package the published
+ * runtime dependencies pull in, so the temporary install can pin them all.
+ */
+function lockedRuntimeClosure(pkg: PackageJson, lock: BunLock): Map<string, string> {
+  const roots = [...Object.keys(pkg.dependencies ?? {}), ...Object.keys(pkg.peerDependencies ?? {})]
+  const pinned = new Map<string, string>()
+  const queue = [...roots]
+  for (let name = queue.shift(); name !== undefined; name = queue.shift()) {
+    if (pinned.has(name)) {
+      continue
+    }
+    const entry = lock.packages[name] as LockEntry | undefined
+    if (entry === undefined) {
+      throw new Error(`bun.lock has no hoisted entry for ${name}`)
+    }
+    pinned.set(name, parseIdent(entry[0]).version)
+    queue.push(...Object.keys(entry[2]?.dependencies ?? {}))
+  }
+  return pinned
+}
+
+/**
+ * Lists the deno.json `npm:` imports that are versionless or pin a version
+ * other than bun.lock's.
+ */
+function denoImportDrift(imports: Record<string, string>, pinned: Map<string, string>): string[] {
+  const drift: string[] = []
+  for (const [key, target] of Object.entries(imports)) {
+    if (!target.startsWith("npm:")) {
+      continue
+    }
+    const match = /^npm:((?:@[^/@]+\/)?[^/@]+)(?:@([^/]+))?/.exec(target)
+    const name = match?.[1] ?? ""
+    const version = match?.[2]
+    const locked = pinned.get(name)
+    if (version === undefined || version !== locked) {
+      drift.push(`${key}: ${target} (bun.lock pins ${name}@${locked ?? "nothing"})`)
+    }
+  }
+  return drift
+}
+
 // ── Test Code ─────────────────────────────────────────────────────────
 
-function getTestCode(importPath: string): string {
+function getTestCode(packageName: string, expected: Record<string, string>): string {
   return `
+import { existsSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
 import {
   createFlightClient,
   createFlightSqlClient,
@@ -31,7 +98,18 @@ import {
   DEFAULT_TIMEOUT_MS,
   encodeTableToFlightData,
   decodeFlightDataToTable,
-} from "${importPath}";
+} from "${packageName}";
+import {
+  createTestTable,
+  createIntegerTable,
+  tableToFlightData,
+  collectFlightData,
+  asyncIterable,
+  cmdDescriptor,
+  FlightDataSchema,
+} from "${packageName}/testing";
+
+const expected = ${JSON.stringify(expected)};
 
 // Verify exports exist
 const checks = [
@@ -48,6 +126,13 @@ const checks = [
   ["DEFAULT_TIMEOUT_MS", typeof DEFAULT_TIMEOUT_MS === "number"],
   ["encodeTableToFlightData", typeof encodeTableToFlightData === "function"],
   ["decodeFlightDataToTable", typeof decodeFlightDataToTable === "function"],
+  ["testing/createTestTable", typeof createTestTable === "function"],
+  ["testing/createIntegerTable", typeof createIntegerTable === "function"],
+  ["testing/tableToFlightData", typeof tableToFlightData === "function"],
+  ["testing/collectFlightData", typeof collectFlightData === "function"],
+  ["testing/asyncIterable", typeof asyncIterable === "function"],
+  ["testing/cmdDescriptor", typeof cmdDescriptor === "function"],
+  ["testing/FlightDataSchema", typeof FlightDataSchema === "object" && FlightDataSchema !== null],
 ];
 
 let passed = 0;
@@ -59,6 +144,32 @@ for (const [name, ok] of checks) {
   } else {
     failed++;
     console.error(\`FAIL: \${name} not exported correctly\`);
+  }
+}
+
+// Report the version each dependency resolves to, and require the lockfile's
+function resolvedVersion(name) {
+  let dir = dirname(fileURLToPath(import.meta.resolve(name)));
+  for (;;) {
+    const manifest = join(dir, "package.json");
+    if (existsSync(manifest)) {
+      const pkg = JSON.parse(readFileSync(manifest, "utf8"));
+      if (pkg.name === name) return pkg.version;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
+for (const [name, version] of Object.entries(expected)) {
+  const actual = resolvedVersion(name);
+  if (actual === version) {
+    passed++;
+    console.log(\`resolved \${name}@\${actual}\`);
+  } else {
+    failed++;
+    console.error(\`FAIL: \${name} resolved to \${actual}, bun.lock pins \${version}\`);
   }
 }
 
@@ -91,6 +202,19 @@ try {
 } catch (error) {
   failed++;
   console.error("FAIL: FlightError.isError threw:", error);
+}
+
+// Round-trip a testing helper table through the IPC encoder
+try {
+  const table = createIntegerTable(3);
+  const decoded = await decodeFlightDataToTable(encodeTableToFlightData(table));
+  if (decoded.numRows !== 3) {
+    throw new Error(\`expected 3 rows, got \${decoded.numRows}\`);
+  }
+  passed++;
+} catch (error) {
+  failed++;
+  console.error("FAIL: IPC round trip threw:", error);
 }
 
 console.log(\`Passed: \${passed}, Failed: \${failed}\`);
@@ -137,40 +261,103 @@ async function checkRuntime(
   })
 }
 
-// ── Test Runner ───────────────────────────────────────────────────────
+// ── Process helpers ───────────────────────────────────────────────────
 
-async function runTest(
-  runtime: RuntimeInfo,
-  testFile: string,
-  testDir: string,
-  importMapPath: string
-): Promise<{ success: boolean; output: string }> {
+async function run(
+  command: string,
+  args: string[],
+  cwd: string
+): Promise<{ success: boolean; output: string; stdout: string }> {
   return new Promise((resolve) => {
-    let args = [...runtime.args]
-    // Add import map for Deno
-    if (runtime.name === "Deno") {
-      args = ["run", "--allow-read", "--allow-env", "--allow-net", `--import-map=${importMapPath}`]
-    }
-    args.push(testFile)
-
-    const proc = spawn(runtime.command, args, { cwd: testDir, stdio: ["ignore", "pipe", "pipe"] })
+    const proc = spawn(command, args, { cwd, stdio: ["ignore", "pipe", "pipe"] })
     let output = ""
+    let stdout = ""
 
     proc.stdout.on("data", (data: Buffer) => {
       output += data.toString()
+      stdout += data.toString()
     })
     proc.stderr.on("data", (data: Buffer) => {
       output += data.toString()
     })
 
     proc.on("error", (error) => {
-      resolve({ success: false, output: error.message })
+      resolve({ success: false, output: error.message, stdout })
     })
 
     proc.on("close", (code) => {
-      resolve({ success: code === 0, output: output.trim() })
+      resolve({ success: code === 0, output: output.trim(), stdout })
     })
   })
+}
+
+async function runChecked(command: string, args: string[], cwd: string): Promise<string> {
+  const result = await run(command, args, cwd)
+  if (!result.success) {
+    throw new Error(`${command} ${args.join(" ")} failed:\n${result.output}`)
+  }
+  return result.stdout
+}
+
+// ── Setup ─────────────────────────────────────────────────────────────
+
+/**
+ * Packs the build and installs the tarball into `projectDir`, pinning every
+ * runtime dependency to its bun.lock version.
+ *
+ * @returns the pinned versions of the direct runtime dependencies
+ */
+async function installPackedBuild(
+  root: string,
+  tmpDir: string,
+  projectDir: string
+): Promise<{ packageName: string; expected: Record<string, string> }> {
+  const pkg = JSON.parse(await readFile(join(root, "package.json"), "utf8")) as PackageJson
+  const lock = Bun.JSONC.parse(await readFile(join(root, "bun.lock"), "utf8")) as BunLock
+  const pinned = lockedRuntimeClosure(pkg, lock)
+
+  const deno = Bun.JSONC.parse(await readFile(join(root, "deno.json"), "utf8")) as {
+    imports?: Record<string, string>
+  }
+  const drift = denoImportDrift(deno.imports ?? {}, pinned)
+  if (drift.length > 0) {
+    throw new Error(`deno.json imports do not match bun.lock:\n  ${drift.join("\n  ")}`)
+  }
+
+  const packed = JSON.parse(
+    await runChecked(
+      "npm",
+      ["pack", "--ignore-scripts", "--json", "--pack-destination", tmpDir],
+      root
+    )
+  ) as { filename: string }[]
+  const tarball = join(tmpDir, packed[0].filename)
+
+  const peers = Object.fromEntries(
+    Object.keys(pkg.peerDependencies ?? {}).map((name) => [name, pinned.get(name) ?? ""])
+  )
+  await mkdir(projectDir)
+  await writeFile(
+    join(projectDir, "package.json"),
+    JSON.stringify(
+      {
+        name: "validate-runtime",
+        private: true,
+        type: "module",
+        dependencies: { [pkg.name]: `file:${tarball}`, ...peers },
+        overrides: Object.fromEntries(pinned)
+      },
+      null,
+      2
+    )
+  )
+  // Carries the repo's release-age quarantine into the temporary install
+  await copyFile(join(root, "bunfig.toml"), join(projectDir, "bunfig.toml"))
+  await runChecked("bun", ["install", "--linker", "hoisted", "--ignore-scripts"], projectDir)
+
+  const direct = [...Object.keys(pkg.dependencies ?? {}), ...Object.keys(peers)]
+  const expected = Object.fromEntries(direct.map((name) => [name, pinned.get(name) ?? ""]))
+  return { packageName: pkg.name, expected }
 }
 
 // ── Main ──────────────────────────────────────────────────────────────
@@ -182,13 +369,10 @@ async function main(): Promise<void> {
   // Check available runtimes
   const runtimes: RuntimeInfo[] = await Promise.all([
     checkRuntime("Bun", "bun", "--version").then((r) => ({ ...r, args: ["run"] })),
-    checkRuntime("Node.js", "node", "--version").then((r) => ({
-      ...r,
-      args: ["--experimental-vm-modules"]
-    })),
+    checkRuntime("Node.js", "node", "--version"),
     checkRuntime("Deno", "deno", "--version").then((r) => ({
       ...r,
-      args: ["run", "--allow-read", "--allow-env", "--allow-net", "--node-modules-dir=auto"]
+      args: ["run", "--allow-read", "--allow-env", "--node-modules-dir=manual", "--cached-only"]
     }))
   ])
 
@@ -202,35 +386,24 @@ async function main(): Promise<void> {
   const available = runtimes.filter((r) => r.available)
   if (available.length === 0) {
     console.error("No runtimes available for testing")
-    process.exit(1)
+    process.exitCode = 1
+    return
   }
 
-  // Create temporary test directory
   const tmpDir = await mkdtemp(join(tmpdir(), "arrow-flight-test-"))
-  const distPath = join(process.cwd(), "dist", "index.js")
 
   try {
-    // Write test file that imports directly from dist using absolute path
-    const testFile = join(tmpDir, "test.mjs")
-    await writeFile(testFile, getTestCode(distPath))
+    const projectDir = join(tmpDir, "project")
+    const { packageName, expected } = await installPackedBuild(process.cwd(), tmpDir, projectDir)
+    console.log(`Installed the packed ${packageName} with bun.lock versions:`)
+    for (const [name, version] of Object.entries(expected)) {
+      console.log(`  ${name}@${version}`)
+    }
+    console.log()
 
-    // Create import map for Deno
-    const importMapPath = join(tmpDir, "import_map.json")
-    await writeFile(
-      importMapPath,
-      JSON.stringify({
-        imports: {
-          "@connectrpc/connect-node": "npm:@connectrpc/connect-node",
-          "@connectrpc/connect": "npm:@connectrpc/connect",
-          "@bufbuild/protobuf": "npm:@bufbuild/protobuf",
-          "@bufbuild/protobuf/wkt": "npm:@bufbuild/protobuf/wkt",
-          "@bufbuild/protobuf/codegenv2": "npm:@bufbuild/protobuf/codegenv2",
-          "apache-arrow": "npm:apache-arrow"
-        }
-      })
-    )
+    const testFile = join(projectDir, "test.mjs")
+    await writeFile(testFile, getTestCode(packageName, expected))
 
-    // Run tests
     console.log("Running validation tests:")
     console.log("-".repeat(40))
 
@@ -238,17 +411,16 @@ async function main(): Promise<void> {
     let failed = 0
 
     for (const runtime of available) {
-      process.stdout.write(`${runtime.name}: `)
-      const result = await runTest(runtime, testFile, tmpDir, importMapPath)
+      const result = await run(runtime.command, [...runtime.args, testFile], projectDir)
 
       if (result.success) {
-        console.log("✓ PASS")
+        console.log(`${runtime.name}: ✓ PASS`)
         passed++
       } else {
-        console.log("✗ FAIL")
-        console.log(`  Output: ${result.output}`)
+        console.log(`${runtime.name}: ✗ FAIL`)
         failed++
       }
+      console.log(`  ${result.output.split("\n").join("\n  ")}`)
     }
 
     console.log("-".repeat(40))
@@ -257,15 +429,14 @@ async function main(): Promise<void> {
     console.log()
 
     if (failed > 0) {
-      process.exit(1)
+      process.exitCode = 1
     }
   } finally {
-    // Cleanup
     await rm(tmpDir, { recursive: true, force: true })
   }
 }
 
 main().catch((error: unknown) => {
   console.error("Validation failed:", error)
-  process.exit(1)
+  process.exitCode = 1
 })
