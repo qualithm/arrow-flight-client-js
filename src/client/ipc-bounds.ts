@@ -151,52 +151,68 @@ function isEndOfStream(header: Uint8Array): boolean {
 }
 
 /**
- * Refuse an IPC message header whose lengths don't fit the bytes that arrived with it.
+ * Refuse a body that is not exactly the header's `bodyLength`. Arrow counts body padding in
+ * `bodyLength`, so a conforming writer never sends trailing bytes. Any extra bytes would be framed
+ * and decoded as further IPC messages that this walk never saw.
+ */
+function checkBodyLength(bodyLength: number, body: Uint8Array): void {
+  if (body.byteLength !== bodyLength) {
+    throw new HeaderBoundsError()
+  }
+}
+
+/** Check the lengths in the `MessageHeader` union member at `table` against the body. */
+function checkMessageHeader(reader: Reader, type: number, table: number, bodyLength: number): void {
+  if (type === HEADER_RECORD_BATCH) {
+    checkRecordBatch(reader, table, bodyLength)
+  } else if (type === HEADER_DICTIONARY_BATCH) {
+    const data = reader.field(table, 1)
+    if (data !== undefined) {
+      checkRecordBatch(reader, reader.deref(data), bodyLength)
+    }
+  } else if (type === HEADER_SCHEMA) {
+    const fields = reader.field(table, 1)
+    if (fields !== undefined) {
+      checkFields(reader, reader.deref(fields), 0)
+    }
+    const metadata = reader.field(table, 2)
+    if (metadata !== undefined) {
+      checkKeyValues(reader, reader.deref(metadata))
+    }
+  }
+}
+
+/**
+ * Refuse an IPC message header whose lengths don't fit the bytes that arrived with it, or whose
+ * body is not exactly the length the header declares.
  *
  * @param header - the FlightData's `dataHeader`: one flatbuffer-encoded `Message`
  * @param body - the FlightData's `dataBody`
- * @throws {FlightDecodeError} When any length in the header points outside the header or body
+ * @returns The header's `bodyLength`, which the checks guarantee is `body.byteLength`
+ * @throws {FlightDecodeError} When any length in the header points outside the header or body, or
+ *   the body is longer or shorter than the header's `bodyLength`
  */
-export function checkIpcHeader(header: Uint8Array, body: Uint8Array): void {
-  if (isEndOfStream(header)) {
-    return
-  }
+export function checkIpcHeader(header: Uint8Array, body: Uint8Array): number {
   try {
+    if (isEndOfStream(header)) {
+      checkBodyLength(0, body)
+      return 0
+    }
     const reader = new Reader(header)
     const message = reader.deref(0)
-    const typeAt = reader.field(message, 1)
-    const headerAt = reader.field(message, 2)
-    if (typeAt === undefined || headerAt === undefined) {
-      return
-    }
-    const type = reader.u8(typeAt)
     const bodyAt = reader.field(message, 3)
     const bodyLength = bodyAt === undefined ? 0 : reader.i64(bodyAt)
-    if (bodyLength > body.byteLength) {
-      throw new HeaderBoundsError()
-    }
-    const table = reader.deref(headerAt)
-    if (type === HEADER_RECORD_BATCH) {
-      checkRecordBatch(reader, table, bodyLength)
-    } else if (type === HEADER_DICTIONARY_BATCH) {
-      const data = reader.field(table, 1)
-      if (data !== undefined) {
-        checkRecordBatch(reader, reader.deref(data), bodyLength)
-      }
-    } else if (type === HEADER_SCHEMA) {
-      const fields = reader.field(table, 1)
-      if (fields !== undefined) {
-        checkFields(reader, reader.deref(fields), 0)
-      }
-      const metadata = reader.field(table, 2)
-      if (metadata !== undefined) {
-        checkKeyValues(reader, reader.deref(metadata))
-      }
+    checkBodyLength(bodyLength, body)
+    const typeAt = reader.field(message, 1)
+    const headerAt = reader.field(message, 2)
+    if (typeAt !== undefined && headerAt !== undefined) {
+      checkMessageHeader(reader, reader.u8(typeAt), reader.deref(headerAt), bodyLength)
     }
     const metadata = reader.field(message, 4)
     if (metadata !== undefined) {
       checkKeyValues(reader, reader.deref(metadata))
     }
+    return bodyLength
   } catch (error) {
     // Every read is bounds-checked, so a bounds failure is the only thing that can land here.
     throw new FlightDecodeError("flight data header has a length outside its bytes", error)
