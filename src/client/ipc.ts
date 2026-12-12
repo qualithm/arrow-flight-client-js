@@ -76,11 +76,11 @@ export async function* decodeFlightDataStream<T extends TypeMap = TypeMap>(
       continue
     }
 
-    checkIpcHeader(data.dataHeader, data.dataBody)
+    const bodyLength = checkIpcHeader(data.dataHeader, data.dataBody)
 
     // Reconstruct the IPC message by concatenating header and body
     // Arrow IPC streaming format: [continuation, metadata_size, metadata, body]
-    const ipcMessage = createIpcMessage(data.dataHeader, data.dataBody)
+    const ipcMessage = createIpcMessage(data.dataHeader, data.dataBody, bodyLength)
     ipcChunks.push(ipcMessage)
   }
 
@@ -220,9 +220,16 @@ export async function* encodeTableToFlightData(table: Table): AsyncGenerator<Fli
  * Create an IPC message from Flight data header and body.
  *
  * Arrow IPC streaming format uses a continuation marker, followed by
- * the metadata size, metadata, and body.
+ * the metadata size, metadata, and body. Only the first `bodyLength` body bytes are framed, so
+ * bytes past the declared body can never be read as a further message.
  */
-function createIpcMessage(dataHeader: Uint8Array, dataBody: Uint8Array): Uint8Array {
+function createIpcMessage(
+  dataHeader: Uint8Array,
+  dataBody: Uint8Array,
+  bodyLength: number
+): Uint8Array {
+  const body = dataBody.subarray(0, bodyLength)
+
   // Arrow IPC stream format:
   // - 4 bytes: continuation marker (0xFFFFFFFF)
   // - 4 bytes: metadata size (little-endian)
@@ -236,7 +243,7 @@ function createIpcMessage(dataHeader: Uint8Array, dataBody: Uint8Array): Uint8Ar
   const metadataPaddedLength = Math.ceil(dataHeader.length / alignment) * alignment
   const padding = metadataPaddedLength - dataHeader.length
 
-  const messageLength = 4 + 4 + metadataPaddedLength + dataBody.length
+  const messageLength = 4 + 4 + metadataPaddedLength + body.length
   const message = new Uint8Array(messageLength)
   const view = new DataView(message.buffer)
 
@@ -258,7 +265,7 @@ function createIpcMessage(dataHeader: Uint8Array, dataBody: Uint8Array): Uint8Ar
   offset += padding
 
   // Write body
-  message.set(dataBody, offset)
+  message.set(body, offset)
 
   return message
 }
