@@ -16,7 +16,13 @@ import {
   type Result,
   type SchemaResult
 } from "../gen/arrow/flight/Flight_pb.js"
-import { FlightAuthError, FlightConnectionError, FlightError, FlightServerError } from "./errors.js"
+import {
+  FlightAuthError,
+  FlightConnectionError,
+  FlightError,
+  FlightMessageSizeError,
+  FlightServerError
+} from "./errors.js"
 import {
   type AuthOptions,
   type FlightAction,
@@ -24,9 +30,28 @@ import {
   type FlightCriteria,
   type FlightDescriptorInput,
   type FlightTicket,
+  MAX_MESSAGE_BYTES,
   type ResolvedFlightClientOptions,
   resolveOptions
 } from "./types.js"
+
+/** Matches connect's local read, decompressed read or write limit error, capturing the limit. */
+const MESSAGE_LIMIT_PATTERN =
+  /larger than configured (readMaxBytes|writeMaxBytes) \d+( after decompression)?$/
+
+/**
+ * Checks a message size limit is one the transport can apply.
+ *
+ * @throws {FlightError} If the value is not an integer from 1 to `MAX_MESSAGE_BYTES`
+ */
+function assertMessageLimit(name: string, value: number | undefined): void {
+  if (
+    value !== undefined &&
+    !(Number.isInteger(value) && value >= 1 && value <= MAX_MESSAGE_BYTES)
+  ) {
+    throw new FlightError(`${name} must be an integer from 1 to ${String(MAX_MESSAGE_BYTES)}`)
+  }
+}
 
 /**
  * Render a ConnectRPC error code as the canonical lowercase wire name
@@ -83,7 +108,8 @@ export class FlightClient {
 
   /**
    * @param options - Client configuration
-   * @throws {FlightError} If `tls` is set and `url` is not an `https://` URL
+   * @throws {FlightError} If `tls` is set and `url` is not an `https://` URL, or
+   * `readMaxBytes` or `writeMaxBytes` is not an integer from 1 to 4294967295
    */
   constructor(options: FlightClientOptions) {
     this.#options = resolveOptions(options)
@@ -92,13 +118,19 @@ export class FlightClient {
     if (this.#options.tls !== undefined && !/^https:\/\//i.test(this.#options.url)) {
       throw new FlightError("tls options require an https:// url")
     }
+    assertMessageLimit("readMaxBytes", this.#options.readMaxBytes)
+    assertMessageLimit("writeMaxBytes", this.#options.writeMaxBytes)
 
     // Build node options with TLS configuration if provided
     const nodeOptions = this.#buildNodeOptions()
 
     const transport = createGrpcTransport({
       baseUrl: this.#options.url,
-      nodeOptions
+      nodeOptions,
+      readMaxBytes: this.#options.readMaxBytes,
+      writeMaxBytes: this.#options.writeMaxBytes,
+      sendCompression: this.#options.sendCompression,
+      acceptCompression: this.#options.acceptCompression
     })
 
     this.#client = createClient(FlightService, transport)
@@ -625,6 +657,20 @@ export class FlightClient {
         connectError.code === Code.PermissionDenied
       ) {
         return new FlightAuthError(`${operation} failed: ${connectError.message}`, error)
+      }
+
+      const rawMessage = connectError.rawMessage ?? connectError.message
+      const limit =
+        connectError.code === Code.ResourceExhausted
+          ? MESSAGE_LIMIT_PATTERN.exec(rawMessage)?.[1]
+          : undefined
+      if (limit === "readMaxBytes" || limit === "writeMaxBytes") {
+        return new FlightMessageSizeError(
+          `${operation} failed: ${rawMessage}`,
+          limit,
+          this.#options[limit] ?? MAX_MESSAGE_BYTES,
+          error
+        )
       }
 
       return new FlightServerError(
