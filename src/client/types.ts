@@ -1,5 +1,7 @@
 import type * as http2 from "node:http2"
 
+import type { Compression } from "@connectrpc/connect/protocol"
+
 /**
  * TLS options for mTLS authentication.
  * These are passed directly to Node.js HTTP/2 client.
@@ -142,18 +144,72 @@ export type FlightClientOptions = {
    * Advanced use only.
    */
   nodeOptions?: http2.ClientSessionOptions | http2.SecureClientSessionOptions
+
+  /**
+   * Largest single message, in bytes, the client accepts from the server.
+   *
+   * Checked against each message's length prefix before its body is buffered,
+   * and against the decompressed size of a compressed message. A larger
+   * message fails the call with a `FlightMessageSizeError`. Must be an
+   * integer from 1 to 4294967295.
+   * @default 67108864 (64 MiB)
+   */
+  readMaxBytes?: number
+
+  /**
+   * Largest single message, in bytes, the client sends to the server.
+   *
+   * A larger message fails the call with a `FlightMessageSizeError` before it
+   * is sent. Must be an integer from 1 to 4294967295.
+   * @default 4294967295
+   */
+  writeMaxBytes?: number
+
+  /**
+   * Compression applied to request messages, such as `compressionGzip` from
+   * `@connectrpc/connect-node`.
+   * @default undefined (requests are sent uncompressed)
+   */
+  sendCompression?: Compression
+
+  /**
+   * Compression the client accepts on response messages, most preferred first.
+   * Pass an empty array to accept only uncompressed responses.
+   * @default [gzip, brotli]
+   */
+  acceptCompression?: Compression[]
 }
 
 /**
  * Resolved configuration with defaults applied.
  */
-export type ResolvedFlightClientOptions = Required<Pick<FlightClientOptions, "url" | "timeoutMs">> &
-  Pick<FlightClientOptions, "headers" | "auth" | "authProvider" | "tls" | "nodeOptions">
+export type ResolvedFlightClientOptions = Required<
+  Pick<FlightClientOptions, "url" | "timeoutMs" | "readMaxBytes">
+> &
+  Pick<
+    FlightClientOptions,
+    | "headers"
+    | "auth"
+    | "authProvider"
+    | "tls"
+    | "nodeOptions"
+    | "writeMaxBytes"
+    | "sendCompression"
+    | "acceptCompression"
+  >
 
 /**
  * Default timeout for Flight client requests (30 seconds).
  */
 export const DEFAULT_TIMEOUT_MS = 30_000
+
+/**
+ * Default cap on a single message read from the server (64 MiB).
+ */
+export const DEFAULT_READ_MAX_BYTES = 64 * 1024 * 1024
+
+/** The largest message size the transport supports, and the `writeMaxBytes` default. */
+export const MAX_MESSAGE_BYTES = 0xffffffff
 
 /**
  * Applies default values to client options.
@@ -166,7 +222,11 @@ export function resolveOptions(options: FlightClientOptions): ResolvedFlightClie
     auth: options.auth,
     authProvider: options.authProvider,
     tls: options.tls,
-    nodeOptions: options.nodeOptions
+    nodeOptions: options.nodeOptions,
+    readMaxBytes: options.readMaxBytes ?? DEFAULT_READ_MAX_BYTES,
+    writeMaxBytes: options.writeMaxBytes,
+    sendCompression: options.sendCompression,
+    acceptCompression: options.acceptCompression
   }
 }
 

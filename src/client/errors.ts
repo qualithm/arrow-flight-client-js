@@ -133,3 +133,34 @@ export class FlightDecodeError extends FlightError {
     return error instanceof FlightDecodeError
   }
 }
+
+/**
+ * Error thrown when a message exceeds the client's `readMaxBytes` or
+ * `writeMaxBytes` limit.
+ */
+export class FlightMessageSizeError extends FlightError {
+  /** Error name for identification. */
+  override readonly name: string = "FlightMessageSizeError"
+  /** The option whose limit was exceeded. */
+  readonly limit: "readMaxBytes" | "writeMaxBytes"
+  /** The configured limit, in bytes. */
+  readonly limitBytes: number
+
+  constructor(
+    message: string,
+    limit: "readMaxBytes" | "writeMaxBytes",
+    limitBytes: number,
+    cause?: unknown
+  ) {
+    super(message, cause)
+    this.limit = limit
+    this.limitBytes = limitBytes
+  }
+
+  /**
+   * Type guard to check if an error is a FlightMessageSizeError.
+   */
+  static override isError(error: unknown): error is FlightMessageSizeError {
+    return error instanceof FlightMessageSizeError
+  }
+}
