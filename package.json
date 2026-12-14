@@ -35,10 +35,10 @@
       "types": "./dist/index.d.ts"
     },
     "./testing": {
-      "bun": "./dist/testing/index.js",
-      "deno": "./dist/testing/index.js",
-      "node": "./dist/testing/index.js",
-      "import": "./dist/testing/index.js",
+      "bun": "./dist/testing/missing.js",
+      "deno": "./dist/testing/missing.js",
+      "node": "./dist/testing/missing.js",
+      "import": "./dist/testing/missing.js",
       "types": "./dist/testing/index.d.ts"
     }
   },
