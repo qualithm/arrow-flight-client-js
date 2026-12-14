@@ -142,8 +142,16 @@ type BufferKind = "validity" | "offsets32" | "offsets64" | "any" | { bits: numbe
 /** The buffers one field node owns, in IPC order; `undefined` for a layout this walk can't model. */
 type NodeLayout = BufferKind[] | undefined
 
-/** The last schema a stream declared, flattened to its record batch nodes, depth first. */
-export type IpcStreamState = { nodes?: NodeLayout[]; topLevel?: Set<number> }
+/**
+ * The last schema a stream declared, flattened to its record batch nodes, depth first. Opaque to
+ * callers: start each stream with `{}` and pass the same object for every message in it.
+ */
+export type IpcStreamState = {
+  /** @hidden */
+  nodes?: NodeLayout[]
+  /** @hidden */
+  topLevel?: Set<number>
+}
 
 /** `Type` union tags (Arrow `Schema.fbs`). */
 const TypeTag = {

@@ -29,6 +29,7 @@ describe("client barrel exports", () => {
     expect(clientModule.FlightMessageSizeError).toBeDefined()
 
     // IPC utilities
+    expect(typeof clientModule.checkIpcHeader).toBe("function")
     expect(clientModule.decodeFlightDataStream).toBeDefined()
     expect(typeof clientModule.decodeFlightDataStream).toBe("function")
     expect(clientModule.decodeFlightDataToTable).toBeDefined()
