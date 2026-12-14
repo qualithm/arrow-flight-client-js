@@ -26,6 +26,7 @@ export {
 
 // IPC utilities
 export {
+  checkIpcHeader,
   createFlightDataFromIpc,
   decodeFlightDataStream,
   decodeFlightDataToTable,
@@ -52,6 +53,7 @@ export type {
   FlightCriteria,
   FlightDescriptorInput,
   FlightTicket,
+  IpcStreamState,
   PreparedStatement,
   ResolvedFlightClientOptions,
   TlsOptions,
