@@ -319,46 +319,71 @@ function readBuffers(reader: Reader, batch: number, bodyLength: number): number[
 }
 
 /**
- * Refuse a buffer too short for its node's rows. A layout this walk can't model, or one that
- * doesn't match the batch's node and buffer counts, leaves the buffer order unknown, so nothing is
- * checked.
+ * Refuse a buffer too short for its node's rows, and a batch whose nodes or buffers don't match the
+ * schema's layout: the decoder reads them in order and ignores any left over, so a mismatch would
+ * otherwise pair buffers with the wrong rows. Past the first field this walk can't model, the order
+ * is unknown, so only the fields before it are checked.
  */
 function checkBufferSizes(layout: NodeLayout[], nodes: Node[], buffers: number[]): void {
-  if (layout.length !== nodes.length) {
-    return
-  }
-  const kinds: { kind: BufferKind; node: Node }[] = []
-  for (const [index, node] of layout.entries()) {
-    if (node === undefined) {
+  let buffer = 0
+  for (const [index, kinds] of layout.entries()) {
+    if (kinds === undefined) {
       return
     }
-    for (const kind of node) {
-      kinds.push({ kind, node: nodes[index] })
-    }
-  }
-  if (kinds.length !== buffers.length) {
-    return
-  }
-  kinds.forEach(({ kind, node }, index) => {
-    if (buffers[index] < bytesNeeded(kind, node.length, node.nulls, buffers[index])) {
+    const node = nodes.at(index)
+    if (node === undefined) {
       throw new HeaderBoundsError()
     }
-  })
+    for (const kind of kinds) {
+      const length = buffers.at(buffer)
+      if (length === undefined || length < bytesNeeded(kind, node.length, node.nulls, length)) {
+        throw new HeaderBoundsError()
+      }
+      buffer++
+    }
+  }
+  if (nodes.length !== layout.length || buffers.length !== buffer) {
+    throw new HeaderBoundsError()
+  }
+}
+
+/**
+ * The most rows a batch may declare when no buffer backs them: a compressed body, or columns that
+ * own no buffers (null and run-end encoded). Far above any real Flight batch, far below a count
+ * that would stall the decoder's callers.
+ */
+const MAX_UNBACKED_ROWS = 2 ** 24
+
+/** Metadata version V5, the first whose buffer layout this walk models (Union lost its bitmap). */
+const METADATA_V5 = 4
+
+/** Whether no buffer backs the batch's rows: its body is compressed, or no top-level column owns one. */
+function isUnbacked(compressed: boolean, schema: IpcStreamState | undefined): boolean {
+  const layout = schema?.nodes
+  if (compressed) {
+    return true
+  }
+  return (
+    layout !== undefined &&
+    [...(schema?.topLevel ?? [])].every((index) => layout[index]?.length === 0)
+  )
 }
 
 /**
  * Check every row count in a record batch against the body: no node may claim more rows than the
  * body has bits, nor more nulls than rows, and a top-level node no more rows than the batch. With
- * the stream's schema, each buffer must also be long enough for its node's rows. A batch of rows
- * with no buffers at all (only null-typed or no columns) is refused too: its body has no bits.
+ * the stream's schema, each buffer must also be long enough for its node's rows. A compressed batch,
+ * or one whose top-level columns own no buffers, is held to `MAX_UNBACKED_ROWS` instead of the bits.
  */
 function checkRecordBatch(
   reader: Reader,
   batch: number,
   bodyLength: number,
-  schema?: IpcStreamState
+  schema?: IpcStreamState & { version: number }
 ): void {
-  const maxRows = bodyLength * 8
+  const compressed = reader.field(batch, 3) !== undefined
+  const layout = schema?.nodes
+  const maxRows = isUnbacked(compressed, schema) ? MAX_UNBACKED_ROWS : bodyLength * 8
   const lengthAt = reader.field(batch, 0)
   const rows = lengthAt === undefined ? 0 : reader.i64(lengthAt)
   if (rows > maxRows) {
@@ -374,8 +399,8 @@ function checkRecordBatch(
   }
   const buffers = readBuffers(reader, batch, bodyLength)
   // Compressed buffers hold fewer bytes than their rows need: only the row caps apply to them.
-  if (schema?.nodes !== undefined && reader.field(batch, 3) === undefined) {
-    checkBufferSizes(schema.nodes, nodes, buffers)
+  if (layout !== undefined && !compressed && (schema?.version ?? 0) >= METADATA_V5) {
+    checkBufferSizes(layout, nodes, buffers)
   }
 }
 
@@ -405,13 +430,12 @@ function checkBodyLength(bodyLength: number, body: Uint8Array): void {
  */
 function checkMessageHeader(
   reader: Reader,
-  type: number,
-  table: number,
+  { type, table, version }: { type: number; table: number; version: number },
   bodyLength: number,
   stream: IpcStreamState | undefined
 ): void {
   if (type === HEADER_RECORD_BATCH) {
-    checkRecordBatch(reader, table, bodyLength, stream)
+    checkRecordBatch(reader, table, bodyLength, stream && { ...stream, version })
   } else if (type === HEADER_DICTIONARY_BATCH) {
     const data = reader.field(table, 1)
     if (data !== undefined) {
@@ -470,7 +494,13 @@ export function checkIpcHeader(
     const typeAt = reader.field(message, 1)
     const headerAt = reader.field(message, 2)
     if (typeAt !== undefined && headerAt !== undefined) {
-      checkMessageHeader(reader, reader.u8(typeAt), reader.deref(headerAt), bodyLength, stream)
+      const version = scalar(reader, message, 0, "i16", 0)
+      checkMessageHeader(
+        reader,
+        { type: reader.u8(typeAt), table: reader.deref(headerAt), version },
+        bodyLength,
+        stream
+      )
     }
     const metadata = reader.field(message, 4)
     if (metadata !== undefined) {
