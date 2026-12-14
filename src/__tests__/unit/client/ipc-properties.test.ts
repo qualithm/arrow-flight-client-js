@@ -26,6 +26,19 @@ function flightData(dataHeader: Uint8Array, dataBody: Uint8Array): FlightData {
   }
 }
 
+/** Set a record batch header's row count and its first field node's length to `rows`. */
+function setRows(header: Uint8Array, rows: bigint): void {
+  const view = new DataView(header.buffer, header.byteOffset, header.byteLength)
+  const deref = (at: number): number => at + view.getUint32(at, true)
+  const field = (table: number, index: number): number => {
+    const vtable = table - view.getInt32(table, true)
+    return table + view.getUint16(vtable + 4 + 2 * index, true)
+  }
+  const batch = deref(field(deref(0), 2))
+  view.setBigInt64(field(batch, 0), rows, true)
+  view.setBigInt64(deref(field(batch, 1)) + 4, rows, true)
+}
+
 async function* streamOf(messages: readonly FlightData[]): AsyncGenerator<FlightData> {
   for (const message of messages) {
     await Promise.resolve()
@@ -123,6 +136,30 @@ describe("flight data decoder properties", () => {
           await decodeOrTypedError(corrupted)
         }
       ),
+      replay()
+    )
+  })
+
+  it("refuses a batch whose declared rows need more bytes than its body holds", async () => {
+    await fc.assert(
+      fc.asyncProperty(arbRows, fc.bigInt({ min: 1n, max: 2n ** 50n }), async (rows, extra) => {
+        const messages = await collect(
+          tableFromArrays({
+            id: Int32Array.from(rows.map((row) => row.id)),
+            name: rows.map((row) => row.name)
+          })
+        )
+        const batch = messages[messages.length - 1]
+        // Int32 rows past a quarter of the body can't all have values.
+        const declared = BigInt(Math.floor(batch.dataBody.byteLength / 4)) + extra
+        const header = Uint8Array.from(batch.dataHeader)
+        setRows(header, declared)
+        const error = await decodeFlightDataToTable(
+          streamOf([...messages.slice(0, -1), flightData(header, batch.dataBody)])
+        ).catch((thrown: unknown) => thrown)
+        expect(error).toBeInstanceOf(FlightDecodeError)
+        expect((error as Error).message).toBe("flight data header has a length outside its bytes")
+      }),
       replay()
     )
   })

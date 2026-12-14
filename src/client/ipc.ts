@@ -18,7 +18,7 @@ import {
 
 import type { FlightData } from "../gen/arrow/flight/Flight_pb.js"
 import { FlightDecodeError } from "./errors.js"
-import { checkIpcHeader } from "./ipc-bounds.js"
+import { checkIpcHeader, type IpcStreamState } from "./ipc-bounds.js"
 
 /**
  * Result of decoding a single FlightData message.
@@ -69,6 +69,7 @@ export async function* decodeFlightDataStream<T extends TypeMap = TypeMap>(
 ): AsyncGenerator<RecordBatch<T>> {
   // Collect all IPC data from the stream
   const ipcChunks: Uint8Array[] = []
+  const bounds: IpcStreamState = {}
 
   for await (const data of stream) {
     // Skip empty messages
@@ -76,7 +77,7 @@ export async function* decodeFlightDataStream<T extends TypeMap = TypeMap>(
       continue
     }
 
-    const bodyLength = checkIpcHeader(data.dataHeader, data.dataBody)
+    const bodyLength = checkIpcHeader(data.dataHeader, data.dataBody, bounds)
 
     // Reconstruct the IPC message by concatenating header and body
     // Arrow IPC streaming format: [continuation, metadata_size, metadata, body]
