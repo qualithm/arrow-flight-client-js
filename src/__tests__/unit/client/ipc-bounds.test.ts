@@ -34,7 +34,7 @@ import { describe, expect, it } from "vitest"
 
 import { FlightDecodeError } from "../../../client/errors.js"
 import { decodeFlightDataStream, encodeTableToFlightData } from "../../../client/ipc.js"
-import { checkIpcHeader } from "../../../client/ipc-bounds.js"
+import { checkIpcHeader, type IpcStreamState } from "../../../client/ipc-bounds.js"
 import type { FlightData } from "../../../gen/arrow/flight/Flight_pb.js"
 
 async function messagesOf(table: Table): Promise<FlightData[]> {
@@ -336,11 +336,12 @@ describe("checkIpcHeader row counts", () => {
       record: vectorFromArray([{ a: 1 }, { a: 2 }], new Struct([new Field("a", new Int32())])),
       nothing: vectorFromArray([null, null], new Null())
     }
-    // A batch of only null columns has an empty body, so its rows exceed the body's bits; beside any
-    // column with data it decodes.
-    const alone = await decodeAll(await messagesOf(new Table({ nothing: columns.nothing })))
-    expect(alone.error).toEqual(BOUNDS)
-
+    // A batch of only null columns has an empty body: its rows are held to a fixed ceiling, not
+    // the body's bits.
+    const nulls = new Table({ nothing: columns.nothing })
+    expect((await decodeAll(await messagesOf(nulls))).error).toBeUndefined()
+    const huge = await patched(nulls, { rows: 2n ** 40n, length: 2n ** 40n, nulls: 2n ** 40n })
+    expect((await decodeAll(huge)).error).toEqual(BOUNDS)
     for (const [name, vector] of Object.entries(columns)) {
       const table = new Table(
         name === "nothing" ? { nothing: vector, float: columns.float } : { [name]: vector }
@@ -357,6 +358,26 @@ describe("checkIpcHeader row counts", () => {
         expect(overstated, name).toEqual(BOUNDS)
       }
     }
+  })
+
+  it("refuses a batch with fewer or more nodes than its schema declares", async () => {
+    const two = await messagesOf(
+      new Table({ a: vectorFromArray([1], new Int32()), b: vectorFromArray([2], new Int32()) })
+    )
+    const one = await messagesOf(oneRow())
+    const twoSchema: IpcStreamState = {}
+    checkIpcHeader(two[0].dataHeader, two[0].dataBody, twoSchema)
+    const oneSchema: IpcStreamState = {}
+    checkIpcHeader(one[0].dataHeader, one[0].dataBody, oneSchema)
+    const oneBatch = last(one)
+    const twoBatch = last(two)
+    expect(() => checkIpcHeader(oneBatch.dataHeader, oneBatch.dataBody, twoSchema)).toThrow(
+      FlightDecodeError
+    )
+    expect(() => checkIpcHeader(twoBatch.dataHeader, twoBatch.dataBody, oneSchema)).toThrow(
+      FlightDecodeError
+    )
+    expect(() => checkIpcHeader(twoBatch.dataHeader, twoBatch.dataBody, twoSchema)).not.toThrow()
   })
 
   it("still decodes nested, nullable and dictionary columns", async () => {
