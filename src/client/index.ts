@@ -34,6 +34,7 @@ export {
   getSchemaFromFlightData,
   parseIpcMessage
 } from "./ipc.js"
+export { checkIpcHeader, type IpcStreamState } from "./ipc-bounds.js"
 
 // Types
 export type {
