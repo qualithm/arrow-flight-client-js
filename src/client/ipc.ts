@@ -7,17 +7,24 @@
  */
 
 import {
+  type Data,
+  DataType,
+  type Dictionary,
+  makeBuilder,
+  makeData,
+  makeVector,
   Message,
-  type RecordBatch,
+  RecordBatch,
   RecordBatchReader,
   RecordBatchStreamWriter,
   type Schema,
+  Struct,
   Table,
   type TypeMap
 } from "apache-arrow"
 
 import type { FlightData } from "../gen/arrow/flight/Flight_pb.js"
-import { FlightDecodeError } from "./errors.js"
+import { FlightDecodeError, FlightError } from "./errors.js"
 import { checkIpcHeader, type IpcStreamState } from "./ipc-bounds.js"
 
 /**
@@ -141,15 +148,37 @@ export async function decodeFlightDataToTable<T extends TypeMap = TypeMap>(
   return new Table<T>(batches)
 }
 
+/** Default cap on one FlightData message's header plus body: 2 MiB. */
+export const DEFAULT_MAX_FLIGHT_DATA_BYTES = 2 * 1024 * 1024
+
+/**
+ * Options for encoding record batches into FlightData messages.
+ */
+export type EncodeFlightDataOptions = {
+  /**
+   * The most bytes one FlightData message's header and body may hold
+   * together. A record batch over it is sent as row ranges, each with its
+   * dictionary columns re-encoded to the values the range uses. Keep it well
+   * under the server's gRPC message limit.
+   * @default 2097152
+   */
+  maxFlightDataBytes?: number
+}
+
 /**
  * Encode Arrow RecordBatches into FlightData messages for upload.
  *
  * Produces a stream of FlightData messages suitable for DoPut operations.
  * The first message contains the schema, followed by record batch messages.
+ * A batch whose messages would exceed `maxFlightDataBytes` is split into row
+ * ranges that fit.
  *
  * @param batches - Async iterable of RecordBatch objects to encode
  * @param schema - Arrow Schema for the data
+ * @param options - Message size cap
  * @yields FlightData messages
+ * @throws {FlightError} If `maxFlightDataBytes` is not a positive integer, or
+ * one row alone encodes to a message over it
  *
  * @example
  * ```ts
@@ -162,25 +191,23 @@ export async function decodeFlightDataToTable<T extends TypeMap = TypeMap>(
  */
 export async function* encodeRecordBatchesToFlightData(
   batches: AsyncIterable<RecordBatch> | Iterable<RecordBatch>,
-  schema: Schema
+  schema: Schema,
+  options?: EncodeFlightDataOptions
 ): AsyncGenerator<FlightData> {
+  const maxBytes = resolveMaxFlightDataBytes(options)
+
   // Collect all batches first (we need to write them as a complete IPC stream)
   const batchArray: RecordBatch[] = []
   for await (const batch of batches) {
     batchArray.push(batch)
   }
 
-  // Create an IPC stream writer and write all batches
-  const writer = new RecordBatchStreamWriter()
-  writer.reset(undefined, schema)
-
+  const pieces: RecordBatch[] = []
   for (const batch of batchArray) {
-    writer.write(batch)
+    fitBatch(batch, maxBytes, pieces)
   }
-  writer.finish()
 
-  // Get the complete IPC stream
-  const ipcBytes = writer.toUint8Array(true)
+  const ipcBytes = writeIpcStream(pieces, schema)
 
   // The Flight wire contract requires the schema as its own first FlightData
   // message and each record batch (or dictionary delta) as a discrete message.
@@ -211,10 +238,121 @@ export async function* encodeRecordBatchesToFlightData(
  * Encode an Arrow Table into FlightData messages for upload.
  *
  * @param table - Arrow Table to encode
+ * @param options - Message size cap
  * @yields FlightData messages
+ * @throws {FlightError} If `maxFlightDataBytes` is not a positive integer, or
+ * one row alone encodes to a message over it
  */
-export async function* encodeTableToFlightData(table: Table): AsyncGenerator<FlightData> {
-  yield* encodeRecordBatchesToFlightData(table.batches, table.schema)
+export async function* encodeTableToFlightData(
+  table: Table,
+  options?: EncodeFlightDataOptions
+): AsyncGenerator<FlightData> {
+  yield* encodeRecordBatchesToFlightData(table.batches, table.schema, options)
+}
+
+function resolveMaxFlightDataBytes(options: EncodeFlightDataOptions | undefined): number {
+  const maxBytes = options?.maxFlightDataBytes ?? DEFAULT_MAX_FLIGHT_DATA_BYTES
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+    throw new FlightError(`maxFlightDataBytes must be a positive integer, got ${String(maxBytes)}`)
+  }
+  return maxBytes
+}
+
+/** Write `batches` as one Arrow IPC stream, schema first. */
+function writeIpcStream(batches: readonly RecordBatch[], schema: Schema): Uint8Array {
+  const writer = new RecordBatchStreamWriter()
+  writer.reset(undefined, schema)
+  for (const batch of batches) {
+    writer.write(batch)
+  }
+  writer.finish()
+  return writer.toUint8Array(true)
+}
+
+/** The largest message `batch` encodes to on its own, its dictionaries included and its schema not. */
+function largestMessageBytes(batch: RecordBatch): number {
+  let largest = 0
+  let first = true
+  for (const messageBytes of splitIpcStreamMessages(writeIpcStream([batch], batch.schema))) {
+    if (first) {
+      first = false
+      continue
+    }
+    const { header, body } = parseIpcMessage(messageBytes)
+    largest = Math.max(largest, header.length + body.length)
+  }
+  return largest
+}
+
+/**
+ * Append `batch` to `out`, or, when one of its messages is over `maxBytes`,
+ * halves of it with their dictionaries re-encoded, split again until each fits.
+ */
+function fitBatch(batch: RecordBatch, maxBytes: number, out: RecordBatch[]): void {
+  const largest = largestMessageBytes(batch)
+  if (largest <= maxBytes) {
+    out.push(batch)
+    return
+  }
+  if (batch.numRows <= 1) {
+    throw new FlightError(
+      `one row encodes to a ${String(largest)}-byte flight data message, over maxFlightDataBytes ${String(maxBytes)}`
+    )
+  }
+  const middle = Math.ceil(batch.numRows / 2)
+  fitBatch(compactDictionaries(batch.slice(0, middle)), maxBytes, out)
+  fitBatch(compactDictionaries(batch.slice(middle)), maxBytes, out)
+}
+
+/**
+ * `batch` with each top-level dictionary column re-encoded to hold only the
+ * values its rows use, so a slice no longer carries the whole dictionary.
+ */
+function compactDictionaries(batch: RecordBatch): RecordBatch {
+  const { fields } = batch.schema
+  if (!fields.some((field) => DataType.isDictionary(field.type))) {
+    return batch
+  }
+  const children = fields.map((field, i) => {
+    const child = batch.data.children[i]
+    return DataType.isDictionary(field.type) ? compactDictionary(child as Data<Dictionary>) : child
+  })
+  return new RecordBatch(
+    batch.schema,
+    makeData({ type: new Struct(fields), length: batch.numRows, nullCount: 0, children })
+  )
+}
+
+function compactDictionary(data: Data<Dictionary>): Data<Dictionary> {
+  const { type } = data
+  const { dictionary } = data
+  if (dictionary === undefined) {
+    return data
+  }
+  const indices = makeBuilder({ type: type.indices, nullValues: [null, undefined] })
+  const remap = new Map<number, number>()
+  const used: number[] = []
+  for (const key of makeVector(data.clone(type.indices))) {
+    if (key === null) {
+      indices.append(null)
+      continue
+    }
+    const oldKey = key
+    let newKey = remap.get(oldKey)
+    if (newKey === undefined) {
+      newKey = used.length
+      remap.set(oldKey, newKey)
+      used.push(oldKey)
+    }
+    indices.append(newKey)
+  }
+  const values = makeBuilder({ type: type.dictionary as DataType, nullValues: [null, undefined] })
+  for (const oldKey of used) {
+    values.append(dictionary.get(oldKey) as unknown)
+  }
+  const compacted = indices.finish().flush().clone(type)
+  compacted.dictionary = values.finish().toVector()
+  return compacted
 }
 
 /**
