@@ -600,6 +600,40 @@ describe("FlightSqlClient", () => {
       expect(mockDoPut).toHaveBeenCalled()
       expect(result.recordCount).toBe(10n)
     })
+
+    it("splits parameter batches under maxFlightDataBytes", async () => {
+      const sizes: number[] = []
+      let descriptors = 0
+      const mockDoPut = vi.fn(async function* (stream: AsyncIterable<FlightData>) {
+        for await (const message of stream) {
+          sizes.push(message.dataHeader.length + message.dataBody.length)
+          if (message.flightDescriptor !== undefined) {
+            descriptors++
+          }
+        }
+        yield createMockUpdateResult(4000n)
+      })
+      const client = new FlightSqlClient(
+        createMockFlightClient({ doPut: mockDoPut as unknown as FlightClient["doPut"] })
+      )
+      const stmt = {
+        handle: new Uint8Array([1, 2, 3]),
+        datasetSchema: new Uint8Array(),
+        parameterSchema: new Uint8Array()
+      }
+      const params = tableFromArrays({
+        n: Float64Array.from({ length: 4000 }, (_, i) => i)
+      })
+
+      const result = await client.executePreparedUpdate(stmt, params.batches, {
+        maxFlightDataBytes: 4096
+      })
+
+      expect(result.recordCount).toBe(4000n)
+      expect(descriptors).toBe(1)
+      expect(sizes.length).toBeGreaterThan(8)
+      expect(Math.max(...sizes)).toBeLessThanOrEqual(4096)
+    })
   })
 
   describe("beginTransaction", () => {

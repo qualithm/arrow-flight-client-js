@@ -39,6 +39,7 @@ export {
 // Constants
 export {
   DEFAULT_IDLE_CONNECTION_TIMEOUT_MS,
+  DEFAULT_MAX_FLIGHT_DATA_BYTES,
   DEFAULT_PING_INTERVAL_MS,
   DEFAULT_PING_TIMEOUT_MS,
   DEFAULT_READ_MAX_BYTES,
@@ -54,6 +55,7 @@ export type {
   CallOptions,
   Compression,
   DecodedFlightData,
+  EncodeFlightDataOptions,
   ExecuteQueryOptions,
   ExecuteUpdateOptions,
   FlightAction,

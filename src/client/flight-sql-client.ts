@@ -36,6 +36,7 @@ import { FlightClient } from "./flight-client.js"
 import {
   decodeFlightDataStream,
   decodeFlightDataToTable,
+  type EncodeFlightDataOptions,
   encodeRecordBatchesToFlightData
 } from "./ipc.js"
 import type { FlightClientOptions, FlightDescriptorInput } from "./types.js"
@@ -497,11 +498,15 @@ export class FlightSqlClient {
    *
    * @param statement - Prepared statement from prepare()
    * @param parameters - Optional parameter values as RecordBatches
+   * @param options - Size cap for each parameter FlightData message
    * @returns Update result with affected row count
+   * @throws {FlightError} If `maxFlightDataBytes` is not a positive integer,
+   * or one parameter row alone encodes to a message over it
    */
   async executePreparedUpdate(
     statement: PreparedStatement,
-    parameters?: AsyncIterable<RecordBatch> | Iterable<RecordBatch>
+    parameters?: AsyncIterable<RecordBatch> | Iterable<RecordBatch>,
+    options?: EncodeFlightDataOptions
   ): Promise<UpdateResult> {
     const command = create(CommandPreparedStatementUpdateSchema, {
       preparedStatementHandle: statement.handle
@@ -541,7 +546,7 @@ export class FlightSqlClient {
           }
         }
 
-        dataStream = withDescriptor(encodeRecordBatchesToFlightData(batchArray, schema))
+        dataStream = withDescriptor(encodeRecordBatchesToFlightData(batchArray, schema, options))
       } else {
         dataStream = this.#createEmptyStream(cmdBytes)
       }
