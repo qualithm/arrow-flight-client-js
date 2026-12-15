@@ -27,6 +27,7 @@ import {
 } from "./errors.js"
 import {
   type AuthOptions,
+  type CallOptions,
   type FlightAction,
   type FlightClientOptions,
   type FlightCriteria,
@@ -156,7 +157,10 @@ export class FlightClient {
       readMaxBytes: this.#options.readMaxBytes,
       writeMaxBytes: this.#options.writeMaxBytes,
       sendCompression: this.#options.sendCompression,
-      acceptCompression: this.#options.acceptCompression
+      acceptCompression: this.#options.acceptCompression,
+      pingIntervalMs: this.#options.pingIntervalMs,
+      pingTimeoutMs: this.#options.pingTimeoutMs,
+      idleConnectionTimeoutMs: this.#options.idleConnectionTimeoutMs
     })
 
     this.#client = createClient(FlightService, transport)
@@ -198,10 +202,13 @@ export class FlightClient {
    * For custom handshake payloads, call this method directly with raw bytes.
    *
    * @param payload - Raw handshake payload (defaults to BasicAuth if auth.type is "basic")
+   * @param options - Per-call signal and deadline; the deadline defaults to `timeoutMs`
    * @returns The authentication token from the server
+   * @throws {FlightTimeoutError} If the deadline passes first
    */
-  async handshake(payload?: Uint8Array): Promise<string> {
+  async handshake(payload?: Uint8Array, options?: CallOptions): Promise<string> {
     this.#assertOpen()
+    const call = this.#callOptions(options, this.#options.timeoutMs)
 
     // Use provided payload or build from basic auth credentials
     let handshakePayload = payload
@@ -235,6 +242,7 @@ export class FlightClient {
 
       // The session token is what this handshake replaces, so never present it
       const stream = this.#client.handshake(requests(), {
+        ...call,
         headers: this.#getRequestHeaders({ includeSessionToken: false })
       })
 
@@ -258,7 +266,7 @@ export class FlightClient {
       if (FlightError.isError(error)) {
         throw error
       }
-      throw this.#wrapError(error, "handshake")
+      throw this.#wrapError(error, "handshake", call.timeoutMs)
     }
   }
 
@@ -299,14 +307,24 @@ export class FlightClient {
    * Get information about a specific flight.
    *
    * @param descriptor - Flight descriptor identifying the dataset
+   * @param options - Per-call signal and deadline; the deadline defaults to `timeoutMs`
    * @returns Flight information including schema and endpoints
+   * @throws {FlightTimeoutError} If the deadline passes first
    */
-  async getFlightInfo(descriptor: FlightDescriptorInput): Promise<FlightInfo> {
+  async getFlightInfo(
+    descriptor: FlightDescriptorInput,
+    options?: CallOptions
+  ): Promise<FlightInfo> {
     this.#assertOpen()
-    return this.#withReauth("getFlightInfo", async () =>
-      this.#client.getFlightInfo(this.#toFlightDescriptor(descriptor), {
-        headers: this.#getRequestHeaders()
-      })
+    const call = this.#callOptions(options, this.#options.timeoutMs)
+    return this.#withReauth(
+      "getFlightInfo",
+      async () =>
+        this.#client.getFlightInfo(this.#toFlightDescriptor(descriptor), {
+          ...call,
+          headers: this.#getRequestHeaders()
+        }),
+      call.timeoutMs
     )
   }
 
@@ -314,14 +332,24 @@ export class FlightClient {
    * Poll for updated flight information (useful for long-running queries).
    *
    * @param descriptor - Flight descriptor identifying the dataset
+   * @param options - Per-call signal and deadline; the deadline defaults to `timeoutMs`
    * @returns Poll information with progress and updated flight info
+   * @throws {FlightTimeoutError} If the deadline passes first
    */
-  async pollFlightInfo(descriptor: FlightDescriptorInput): Promise<PollInfo> {
+  async pollFlightInfo(
+    descriptor: FlightDescriptorInput,
+    options?: CallOptions
+  ): Promise<PollInfo> {
     this.#assertOpen()
-    return this.#withReauth("pollFlightInfo", async () =>
-      this.#client.pollFlightInfo(this.#toFlightDescriptor(descriptor), {
-        headers: this.#getRequestHeaders()
-      })
+    const call = this.#callOptions(options, this.#options.timeoutMs)
+    return this.#withReauth(
+      "pollFlightInfo",
+      async () =>
+        this.#client.pollFlightInfo(this.#toFlightDescriptor(descriptor), {
+          ...call,
+          headers: this.#getRequestHeaders()
+        }),
+      call.timeoutMs
     )
   }
 
@@ -329,14 +357,21 @@ export class FlightClient {
    * Get the schema for a flight.
    *
    * @param descriptor - Flight descriptor identifying the dataset
+   * @param options - Per-call signal and deadline; the deadline defaults to `timeoutMs`
    * @returns Schema result containing the Arrow schema bytes
+   * @throws {FlightTimeoutError} If the deadline passes first
    */
-  async getSchema(descriptor: FlightDescriptorInput): Promise<SchemaResult> {
+  async getSchema(descriptor: FlightDescriptorInput, options?: CallOptions): Promise<SchemaResult> {
     this.#assertOpen()
-    return this.#withReauth("getSchema", async () =>
-      this.#client.getSchema(this.#toFlightDescriptor(descriptor), {
-        headers: this.#getRequestHeaders()
-      })
+    const call = this.#callOptions(options, this.#options.timeoutMs)
+    return this.#withReauth(
+      "getSchema",
+      async () =>
+        this.#client.getSchema(this.#toFlightDescriptor(descriptor), {
+          ...call,
+          headers: this.#getRequestHeaders()
+        }),
+      call.timeoutMs
     )
   }
 
@@ -344,27 +379,36 @@ export class FlightClient {
    * List available flights matching the given criteria.
    *
    * @param criteria - Optional filter criteria for listing flights
+   * @param options - Per-call signal and deadline; no deadline by default
    * @yields FlightInfo for each matching flight
    */
-  async *listFlights(criteria?: FlightCriteria): AsyncIterable<FlightInfo> {
+  async *listFlights(criteria?: FlightCriteria, options?: CallOptions): AsyncIterable<FlightInfo> {
     this.#assertOpen()
-    yield* this.#streamWithReauth("listFlights", () =>
-      this.#client.listFlights(
-        { expression: criteria?.expression ?? new Uint8Array() },
-        { headers: this.#getRequestHeaders() }
-      )
+    const call = this.#callOptions(options)
+    yield* this.#streamWithReauth(
+      "listFlights",
+      () =>
+        this.#client.listFlights(
+          { expression: criteria?.expression ?? new Uint8Array() },
+          { ...call, headers: this.#getRequestHeaders() }
+        ),
+      call.timeoutMs
     )
   }
 
   /**
    * List available actions supported by the server.
    *
+   * @param options - Per-call signal and deadline; no deadline by default
    * @yields ActionType describing each available action
    */
-  async *listActions(): AsyncIterable<ActionType> {
+  async *listActions(options?: CallOptions): AsyncIterable<ActionType> {
     this.#assertOpen()
-    yield* this.#streamWithReauth("listActions", () =>
-      this.#client.listActions({}, { headers: this.#getRequestHeaders() })
+    const call = this.#callOptions(options)
+    yield* this.#streamWithReauth(
+      "listActions",
+      () => this.#client.listActions({}, { ...call, headers: this.#getRequestHeaders() }),
+      call.timeoutMs
     )
   }
 
@@ -372,15 +416,20 @@ export class FlightClient {
    * Execute a custom action on the server.
    *
    * @param action - The action to execute (type and optional body)
+   * @param options - Per-call signal and deadline; no deadline by default
    * @yields Result messages from the server
    */
-  async *doAction(action: FlightAction): AsyncIterable<Result> {
+  async *doAction(action: FlightAction, options?: CallOptions): AsyncIterable<Result> {
     this.#assertOpen()
-    yield* this.#streamWithReauth("doAction", () =>
-      this.#client.doAction(
-        { type: action.type, body: action.body ?? new Uint8Array() },
-        { headers: this.#getRequestHeaders() }
-      )
+    const call = this.#callOptions(options)
+    yield* this.#streamWithReauth(
+      "doAction",
+      () =>
+        this.#client.doAction(
+          { type: action.type, body: action.body ?? new Uint8Array() },
+          { ...call, headers: this.#getRequestHeaders() }
+        ),
+      call.timeoutMs
     )
   }
 
@@ -393,6 +442,7 @@ export class FlightClient {
    * - `decodeFlightDataToTable()` - decode to a single Table
    *
    * @param ticket - The ticket identifying the data to retrieve
+   * @param options - Per-call signal and deadline; no deadline by default
    * @yields FlightData messages containing Arrow IPC data
    *
    * @example
@@ -405,12 +455,13 @@ export class FlightClient {
    * }
    * ```
    */
-  async *doGet(ticket: FlightTicket): AsyncIterable<FlightData> {
+  async *doGet(ticket: FlightTicket, options?: CallOptions): AsyncIterable<FlightData> {
     this.#assertOpen()
-    yield* this.#streamWithReauth("doGet", () =>
-      this.#client.doGet(ticket, {
-        headers: this.#getRequestHeaders()
-      })
+    const call = this.#callOptions(options)
+    yield* this.#streamWithReauth(
+      "doGet",
+      () => this.#client.doGet(ticket, { ...call, headers: this.#getRequestHeaders() }),
+      call.timeoutMs
     )
   }
 
@@ -423,6 +474,7 @@ export class FlightClient {
    * - `encodeTableToFlightData()` - encode a Table
    *
    * @param data - Async iterable of FlightData messages to upload (include descriptor in first message)
+   * @param options - Per-call signal and deadline; no deadline by default
    * @yields PutResult messages from the server
    *
    * @example
@@ -450,24 +502,42 @@ export class FlightClient {
    * }
    * ```
    */
-  async *doPut(data: AsyncIterable<FlightData>): AsyncIterable<PutResult> {
+  async *doPut(data: AsyncIterable<FlightData>, options?: CallOptions): AsyncIterable<PutResult> {
     this.#assertOpen()
+    const call = this.#callOptions(options)
     // No re-auth retry here: the caller's stream has already been partly drained
     // by the time a rejection arrives, and it cannot be replayed.
     await this.#ensureAuth("doPut")
     try {
       const stream = this.#client.doPut(data, {
+        ...call,
         headers: this.#getRequestHeaders()
       })
       for await (const result of stream) {
         yield result
       }
     } catch (error) {
-      throw this.#wrapError(error, "doPut")
+      throw this.#wrapError(error, "doPut", call.timeoutMs)
     }
   }
 
   // ── Private helpers ──────────────────────────────────────────────────
+
+  /**
+   * The signal and deadline to pass to connect for one call: the caller's
+   * `timeoutMs` if given, else `defaultTimeoutMs`. `0` means no deadline,
+   * since connect treats a deadline of 0 as already expired.
+   */
+  #callOptions(
+    options: CallOptions | undefined,
+    defaultTimeoutMs?: number
+  ): { signal?: AbortSignal; timeoutMs?: number } {
+    const timeoutMs = options?.timeoutMs ?? defaultTimeoutMs
+    return {
+      signal: options?.signal,
+      timeoutMs: timeoutMs !== undefined && timeoutMs > 0 ? timeoutMs : undefined
+    }
+  }
 
   /** Throws if the client has been closed. */
   #assertOpen(): void {
@@ -609,13 +679,17 @@ export class FlightClient {
   }
 
   /** Runs a unary call, retrying once with fresh credentials if the server rejects it. */
-  async #withReauth<T>(operation: string, call: () => Promise<T>): Promise<T> {
+  async #withReauth<T>(
+    operation: string,
+    call: () => Promise<T>,
+    timeoutMs: number | undefined
+  ): Promise<T> {
     await this.#ensureAuth(operation)
 
     try {
       return await call()
     } catch (error) {
-      const wrapped = this.#wrapError(error, operation)
+      const wrapped = this.#wrapError(error, operation, timeoutMs)
       if (!this.#canReauth(wrapped)) {
         throw wrapped
       }
@@ -625,7 +699,7 @@ export class FlightClient {
     try {
       return await call()
     } catch (error) {
-      throw this.#wrapError(error, operation)
+      throw this.#wrapError(error, operation, timeoutMs)
     }
   }
 
@@ -637,7 +711,11 @@ export class FlightClient {
    * consumer that has already seen part of a stream would otherwise see the
    * opening messages twice.
    */
-  async *#streamWithReauth<T>(operation: string, start: () => AsyncIterable<T>): AsyncIterable<T> {
+  async *#streamWithReauth<T>(
+    operation: string,
+    start: () => AsyncIterable<T>,
+    timeoutMs: number | undefined
+  ): AsyncIterable<T> {
     await this.#ensureAuth(operation)
 
     let yielded = false
@@ -648,7 +726,7 @@ export class FlightClient {
       }
       return
     } catch (error) {
-      const wrapped = this.#wrapError(error, operation)
+      const wrapped = this.#wrapError(error, operation, timeoutMs)
       if (yielded || !this.#canReauth(wrapped)) {
         throw wrapped
       }
@@ -660,7 +738,7 @@ export class FlightClient {
         yield item
       }
     } catch (error) {
-      throw this.#wrapError(error, operation)
+      throw this.#wrapError(error, operation, timeoutMs)
     }
   }
 
@@ -671,7 +749,8 @@ export class FlightClient {
    */
   #wrapTransportError(
     error: Error & { code: unknown },
-    operation: string
+    operation: string,
+    timeoutMs: number | undefined
   ): FlightError | undefined {
     const message = `${operation} failed: ${error.message}`
     switch (error.code) {
@@ -682,7 +761,7 @@ export class FlightClient {
           ? new FlightConnectionError(message, this.#options.url, error)
           : undefined
       case Code.DeadlineExceeded:
-        return new FlightTimeoutError(message, this.#options.timeoutMs, error)
+        return new FlightTimeoutError(message, timeoutMs ?? 0, error)
       case Code.Canceled:
         return new FlightCancelledError(message, error)
       default:
@@ -690,8 +769,12 @@ export class FlightClient {
     }
   }
 
-  /** Wraps errors in appropriate FlightError subclasses based on error type. */
-  #wrapError(error: unknown, operation: string): FlightError {
+  /**
+   * Wraps errors in appropriate FlightError subclasses based on error type.
+   * `timeoutMs` is the deadline the call ran under, if any, for a
+   * `FlightTimeoutError`.
+   */
+  #wrapError(error: unknown, operation: string, timeoutMs?: number): FlightError {
     if (FlightError.isError(error)) {
       return error
     }
@@ -711,7 +794,7 @@ export class FlightClient {
         return new FlightAuthError(`${operation} failed: ${connectError.message}`, error)
       }
 
-      const transportError = this.#wrapTransportError(connectError, operation)
+      const transportError = this.#wrapTransportError(connectError, operation, timeoutMs)
       if (transportError !== undefined) {
         return transportError
       }

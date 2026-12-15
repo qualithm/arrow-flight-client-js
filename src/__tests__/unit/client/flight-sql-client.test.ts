@@ -187,12 +187,14 @@ describe("FlightSqlClient", () => {
       const mockFlight = createMockFlightClient({ getFlightInfo: mockGetFlightInfo })
       const client = new FlightSqlClient(mockFlight)
 
-      const info = await client.getQueryInfo("SELECT * FROM users")
+      const { signal } = new AbortController()
+      const info = await client.getQueryInfo("SELECT * FROM users", { signal })
 
       expect(mockGetFlightInfo).toHaveBeenCalledWith(
         expect.objectContaining({
           cmd: expect.any(Uint8Array)
-        })
+        }),
+        { signal }
       )
       expect(info).toEqual(mockFlightInfo)
     })
@@ -212,13 +214,14 @@ describe("FlightSqlClient", () => {
       })
       const client = new FlightSqlClient(mockFlight)
 
+      const { signal } = new AbortController()
       const dataMessages: unknown[] = []
-      for await (const data of client.queryStream("SELECT * FROM users")) {
+      for await (const data of client.queryStream("SELECT * FROM users", { signal })) {
         dataMessages.push(data)
       }
 
-      expect(mockGetFlightInfo).toHaveBeenCalled()
-      expect(mockDoGet).toHaveBeenCalledWith({ ticket: new Uint8Array([1, 2, 3]) })
+      expect(mockGetFlightInfo).toHaveBeenCalledWith(expect.anything(), { signal })
+      expect(mockDoGet).toHaveBeenCalledWith({ ticket: new Uint8Array([1, 2, 3]) }, { signal })
       expect(dataMessages).toHaveLength(1)
       expect(dataMessages[0]).toEqual(mockFlightData)
     })

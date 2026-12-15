@@ -101,6 +101,14 @@ export type ExecuteQueryOptions = {
    * If not provided, the query is auto-committed.
    */
   transactionId?: Uint8Array
+
+  /**
+   * Cancels the query, including a result transfer already under way, when
+   * aborted. The query rejects with a `FlightCancelledError`. Pass
+   * `AbortSignal.timeout(ms)` to bound the whole query, since only its
+   * `GetFlightInfo` call has a default deadline.
+   */
+  signal?: AbortSignal
 }
 
 /**
@@ -314,7 +322,8 @@ export class FlightSqlClient {
 
     // Get flight info for the query
     const descriptor: FlightDescriptorInput = { type: "cmd", cmd: cmdBytes }
-    const flightInfo = await this.#flight.getFlightInfo(descriptor)
+    const call = { signal: options?.signal }
+    const flightInfo = await this.#flight.getFlightInfo(descriptor, call)
 
     // Fetch data from each endpoint
     for (const endpoint of flightInfo.endpoint) {
@@ -323,7 +332,7 @@ export class FlightSqlClient {
       }
 
       // Yield FlightData from this endpoint
-      for await (const data of this.#flight.doGet(endpoint.ticket)) {
+      for await (const data of this.#flight.doGet(endpoint.ticket, call)) {
         yield data
       }
     }
@@ -345,7 +354,7 @@ export class FlightSqlClient {
       transactionId: options?.transactionId
     })
     const cmdBytes = packMessage(CommandStatementQuerySchema, command)
-    return this.#flight.getFlightInfo({ type: "cmd", cmd: cmdBytes })
+    return this.#flight.getFlightInfo({ type: "cmd", cmd: cmdBytes }, { signal: options?.signal })
   }
 
   // ── SQL Update Execution ────────────────────────────────────────────

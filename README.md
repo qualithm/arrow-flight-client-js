@@ -192,6 +192,45 @@ const client = createFlightClient({
 
 Both limits take an integer from 1 to 4294967295 and apply per message, not per stream.
 
+### Deadlines and Keepalive
+
+`timeoutMs` is the deadline for each unary call (`getFlightInfo`, `pollFlightInfo`, `getSchema`) and
+for `handshake`. Streaming calls (`doGet`, `doPut`, `doAction`, `listFlights`, `listActions`) have
+no default deadline, so a long transfer is never cut off. Every call takes a `CallOptions` argument
+to set its own `timeoutMs` or `signal`. A call past its deadline rejects with a
+`FlightTimeoutError`; an aborted signal rejects with a `FlightCancelledError`.
+
+```ts
+const client = new FlightClient({ url: "https://flight-server:50051", timeoutMs: 5_000 })
+
+// Bound a whole stream
+for await (const data of client.doGet(ticket, { timeoutMs: 60_000 })) {
+  handle(data)
+}
+
+// Bound a Flight SQL query, including its result transfer
+const table = await sqlClient.query("SELECT * FROM users", {
+  signal: AbortSignal.timeout(10_000)
+})
+```
+
+A query bounded by a signal, `AbortSignal.timeout()` included, rejects with a
+`FlightCancelledError`, not a `FlightTimeoutError`. `query`, `queryBatches`, `queryStream` and
+`getQueryInfo` take a `signal`; prepared statements and metadata queries use only the client's
+`timeoutMs` and the keepalive.
+
+While calls are in flight, the client pings a connection that has received nothing for
+`pingIntervalMs`, and closes it if the ping goes unanswered for `pingTimeoutMs`. Its calls then
+reject with a `FlightConnectionError`, so a connection that stops answering fails a stream instead
+of hanging it.
+
+| Option                    | Default           | Effect                                            |
+| ------------------------- | ----------------- | ------------------------------------------------- |
+| `timeoutMs`               | `30000`           | Deadline for unary calls and `handshake`; `0` off |
+| `pingIntervalMs`          | `30000`           | Quiet time before a keepalive ping                |
+| `pingTimeoutMs`           | `15000`           | Wait for a ping answer before closing             |
+| `idleConnectionTimeoutMs` | `900000` (15 min) | Time an unused connection stays open              |
+
 ### Arrow IPC Utilities
 
 ```ts
