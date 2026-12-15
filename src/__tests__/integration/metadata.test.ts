@@ -129,11 +129,18 @@ describe("Metadata Integration", () => {
         return
       }
 
-      const tables = await client.getTables({ tableNameFilterPattern: "integers" })
+      const exact = await client.getTables({ tableNameFilterPattern: "integers" })
+      const exactNames = exact.getChild("table_name")?.toArray() as string[]
+      expect(exactNames.length).toBeGreaterThanOrEqual(1)
+      expect(exactNames.every((name) => name === "integers")).toBe(true)
 
-      expect(tables).toBeDefined()
-      // Should have at least the integers table
-      expect(tables.numRows).toBeGreaterThanOrEqual(1)
+      const prefixed = await client.getTables({ tableNameFilterPattern: "int%" })
+      const prefixedNames = prefixed.getChild("table_name")?.toArray() as string[]
+      expect(prefixedNames).toContain("integers")
+      expect(prefixedNames.every((name) => name.startsWith("int"))).toBe(true)
+
+      const none = await client.getTables({ tableNameFilterPattern: "no_such_table%" })
+      expect(none.numRows).toBe(0)
     })
   })
 
