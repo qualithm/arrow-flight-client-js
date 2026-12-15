@@ -227,6 +227,7 @@ import {
   FlightError,
   FlightConnectionError,
   FlightAuthError,
+  FlightCancelledError,
   FlightMessageSizeError,
   FlightServerError,
   FlightTimeoutError
@@ -236,20 +237,31 @@ try {
   await client.query("SELECT * FROM users")
 } catch (error) {
   if (FlightConnectionError.isError(error)) {
-    console.error("connection failed:", error.message)
+    console.error(`cannot reach ${error.url}:`, error.message)
+  } else if (FlightTimeoutError.isError(error)) {
+    console.error(`no answer within ${error.timeoutMs} ms:`, error.message)
+  } else if (FlightCancelledError.isError(error)) {
+    console.error("call cancelled:", error.message)
   } else if (FlightAuthError.isError(error)) {
     console.error("authentication failed:", error.message)
   } else if (FlightMessageSizeError.isError(error)) {
     console.error(`message over ${error.limit} (${error.limitBytes} bytes):`, error.message)
   } else if (FlightServerError.isError(error)) {
-    console.error("server error:", error.message)
-  } else if (FlightTimeoutError.isError(error)) {
-    console.error("request timed out:", error.message)
+    console.error(`server error (${error.code}):`, error.message)
   } else if (FlightError.isError(error)) {
     console.error("flight error:", error.message)
   }
 }
 ```
+
+| Error                   | Raised when                                                                                          |
+| ----------------------- | ---------------------------------------------------------------------------------------------------- |
+| `FlightConnectionError` | The server is unreachable: refused, reset or unresolvable connection, or a gRPC `UNAVAILABLE` status |
+| `FlightTimeoutError`    | The call's deadline passed (`DEADLINE_EXCEEDED`)                                                     |
+| `FlightCancelledError`  | The call was cancelled (`CANCELLED`)                                                                 |
+| `FlightServerError`     | A server status no other class covers; `code` holds its lowercase name, such as `not_found`          |
+
+Each error keeps the underlying `ConnectError` as `cause`.
 
 ## API Reference
 

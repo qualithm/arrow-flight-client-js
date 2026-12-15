@@ -18,10 +18,12 @@ import {
 } from "../gen/arrow/flight/Flight_pb.js"
 import {
   FlightAuthError,
+  FlightCancelledError,
   FlightConnectionError,
   FlightError,
   FlightMessageSizeError,
-  FlightServerError
+  FlightServerError,
+  FlightTimeoutError
 } from "./errors.js"
 import {
   type AuthOptions,
@@ -68,6 +70,30 @@ function connectCodeName(code: unknown): string {
     }
   }
   return String(code)
+}
+
+/** Node error codes that mean the connection itself was lost or refused. */
+const CONNECTION_LOSS_CODES = new Set(["ECONNRESET", "ECONNREFUSED", "EPIPE"])
+
+/**
+ * Whether an aborted call's cause chain shows the connection dropped (a reset
+ * socket or a refused stream) rather than a server-chosen abort.
+ */
+function isConnectionLoss(error: unknown): boolean {
+  const seen = new Set<unknown>()
+  let current = error
+  while (current instanceof Error && !seen.has(current)) {
+    seen.add(current)
+    const { code } = current as Error & { code?: unknown }
+    if (typeof code === "string" && CONNECTION_LOSS_CODES.has(code)) {
+      return true
+    }
+    if (current.message.includes("REFUSED_STREAM")) {
+      return true
+    }
+    current = current.cause
+  }
+  return false
 }
 
 /** A rejection from `authProvider`, kept apart so each caller can name its own operation. */
@@ -638,6 +664,32 @@ export class FlightClient {
     }
   }
 
+  /**
+   * Maps the codes connect-node gives transport failures (refused, reset,
+   * unresolvable or timed-out connections, deadlines and cancellation) to the
+   * matching FlightError subclass, or returns undefined for a server status.
+   */
+  #wrapTransportError(
+    error: Error & { code: unknown },
+    operation: string
+  ): FlightError | undefined {
+    const message = `${operation} failed: ${error.message}`
+    switch (error.code) {
+      case Code.Unavailable:
+        return new FlightConnectionError(message, this.#options.url, error)
+      case Code.Aborted:
+        return isConnectionLoss(error)
+          ? new FlightConnectionError(message, this.#options.url, error)
+          : undefined
+      case Code.DeadlineExceeded:
+        return new FlightTimeoutError(message, this.#options.timeoutMs, error)
+      case Code.Canceled:
+        return new FlightCancelledError(message, error)
+      default:
+        return undefined
+    }
+  }
+
   /** Wraps errors in appropriate FlightError subclasses based on error type. */
   #wrapError(error: unknown, operation: string): FlightError {
     if (FlightError.isError(error)) {
@@ -659,6 +711,11 @@ export class FlightClient {
         return new FlightAuthError(`${operation} failed: ${connectError.message}`, error)
       }
 
+      const transportError = this.#wrapTransportError(connectError, operation)
+      if (transportError !== undefined) {
+        return transportError
+      }
+
       const rawMessage = connectError.rawMessage ?? connectError.message
       const limit =
         connectError.code === Code.ResourceExhausted
@@ -677,15 +734,6 @@ export class FlightClient {
         `${operation} failed: ${connectError.message}`,
         connectCodeName(connectError.code),
         connectError.rawMessage,
-        error
-      )
-    }
-
-    // Handle connection errors
-    if (error instanceof Error && error.message.includes("ECONNREFUSED")) {
-      return new FlightConnectionError(
-        `failed to connect to ${this.#options.url}`,
-        this.#options.url,
         error
       )
     }

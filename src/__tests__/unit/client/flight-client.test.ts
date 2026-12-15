@@ -2,10 +2,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import {
   FlightAuthError,
+  FlightCancelledError,
   FlightConnectionError,
   FlightError,
   FlightMessageSizeError,
-  FlightServerError
+  FlightServerError,
+  FlightTimeoutError
 } from "../../../client/errors.js"
 import type { Compression } from "../../../client/index.js"
 
@@ -195,15 +197,122 @@ describe("FlightClient", () => {
       await expect(rejection).rejects.toMatchObject({ code: "not_found" })
     })
 
-    it("wraps connection errors as FlightConnectionError", async () => {
-      const connError = new Error("connect ECONNREFUSED 127.0.0.1:8815")
-      mockGetFlightInfo.mockRejectedValue(connError)
+    describe("transport failures", () => {
+      // Shaped like connect-node's connectErrorFromNodeReason output: the code
+      // it picks, with the node error kept as cause
+      function nodeError(code: string, message: string): Error {
+        return Object.assign(new Error(message), { code })
+      }
+      function transportError(code: number, cause: Error): InstanceType<typeof ConnectError> {
+        const error = new ConnectError(cause.message, code)
+        error.cause = cause
+        return error
+      }
 
-      const client = new FlightClient({ url: "http://localhost:8815" })
+      it("maps a refused connection to FlightConnectionError with the url", async () => {
+        const connectError = transportError(
+          Code.Unavailable,
+          nodeError("ECONNREFUSED", "connect ECONNREFUSED 127.0.0.1:8815")
+        )
+        mockGetFlightInfo.mockRejectedValue(connectError)
 
-      await expect(client.getFlightInfo({ type: "path", path: ["test"] })).rejects.toThrow(
-        FlightConnectionError
-      )
+        const client = new FlightClient({ url: "http://localhost:8815" })
+        const error: unknown = await client
+          .getFlightInfo({ type: "path", path: ["test"] })
+          .catch((e: unknown) => e)
+
+        expect(FlightConnectionError.isError(error)).toBe(true)
+        expect(error).toMatchObject({ url: "http://localhost:8815", cause: connectError })
+      })
+
+      it("maps a reset connection to FlightConnectionError", async () => {
+        const connectError = transportError(
+          Code.Aborted,
+          nodeError("ECONNRESET", "read ECONNRESET")
+        )
+        mockGetFlightInfo.mockRejectedValue(connectError)
+
+        const client = new FlightClient({ url: "http://localhost:8815" })
+        const error: unknown = await client
+          .getFlightInfo({ type: "path", path: ["test"] })
+          .catch((e: unknown) => e)
+
+        expect(FlightConnectionError.isError(error)).toBe(true)
+        expect(error).toMatchObject({ cause: connectError })
+      })
+
+      it("maps an aborted call with a refused stream to FlightConnectionError", async () => {
+        const connectError = transportError(
+          Code.Aborted,
+          new Error("http/2 stream closed with error code REFUSED_STREAM (0x7)")
+        )
+        mockGetFlightInfo.mockRejectedValue(connectError)
+
+        const client = new FlightClient({ url: "http://localhost:8815" })
+
+        await expect(client.getFlightInfo({ type: "path", path: ["test"] })).rejects.toThrow(
+          FlightConnectionError
+        )
+      })
+
+      it("keeps a server-chosen abort as FlightServerError", async () => {
+        mockGetFlightInfo.mockRejectedValue(new ConnectError("transaction conflict", Code.Aborted))
+
+        const client = new FlightClient({ url: "http://localhost:8815" })
+        const rejection = client.getFlightInfo({ type: "path", path: ["test"] })
+
+        await expect(rejection).rejects.toThrow(FlightServerError)
+        await expect(rejection).rejects.toMatchObject({ code: "aborted" })
+      })
+
+      it("maps a deadline to FlightTimeoutError with the configured timeout", async () => {
+        const connectError = new ConnectError("the operation timed out", Code.DeadlineExceeded)
+        mockGetFlightInfo.mockRejectedValue(connectError)
+
+        const client = new FlightClient({ url: "http://localhost:8815", timeoutMs: 1234 })
+        const error: unknown = await client
+          .getFlightInfo({ type: "path", path: ["test"] })
+          .catch((e: unknown) => e)
+
+        expect(FlightTimeoutError.isError(error)).toBe(true)
+        expect(error).toMatchObject({ timeoutMs: 1234, cause: connectError })
+      })
+
+      it("maps a cancelled call to FlightCancelledError", async () => {
+        const connectError = new ConnectError("operation was aborted", Code.Canceled)
+        mockGetFlightInfo.mockRejectedValue(connectError)
+
+        const client = new FlightClient({ url: "http://localhost:8815" })
+        const error: unknown = await client
+          .getFlightInfo({ type: "path", path: ["test"] })
+          .catch((e: unknown) => e)
+
+        expect(FlightCancelledError.isError(error)).toBe(true)
+        expect(error).toMatchObject({ cause: connectError })
+      })
+
+      it("maps a refused connection on a stream to FlightConnectionError", async () => {
+        const connectError = transportError(
+          Code.Unavailable,
+          nodeError("ECONNREFUSED", "connect ECONNREFUSED 127.0.0.1:8815")
+        )
+        mockDoGet.mockImplementation(() => ({
+          [Symbol.asyncIterator]: () => ({
+            next: async () => Promise.reject(connectError)
+          })
+        }))
+
+        const client = new FlightClient({ url: "http://localhost:8815" })
+        const stream = client.doGet({ ticket: new Uint8Array([1]) })
+
+        await expect(
+          (async () => {
+            for await (const _ of stream) {
+              // drain
+            }
+          })()
+        ).rejects.toThrow(FlightConnectionError)
+      })
     })
 
     it("wraps unknown errors as FlightError", async () => {
@@ -1443,7 +1552,7 @@ describe("FlightClient", () => {
 
     it("does not retry errors that are not auth failures", async () => {
       const provider = vi.fn(() => ({ type: "bearer" as const, token: "fine" }))
-      mockGetFlightInfo.mockRejectedValue(new ConnectError("boom", Code.Unavailable))
+      mockGetFlightInfo.mockRejectedValue(new ConnectError("boom", Code.Internal))
 
       const client = new FlightClient({ url: "http://localhost:8815", authProvider: provider })
 
