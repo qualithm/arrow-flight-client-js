@@ -273,6 +273,12 @@ for await (const batch of decodeFlightDataStream(encodeTableToFlightData(table))
 }
 ```
 
+Each encoded FlightData message holds at most `maxFlightDataBytes` (default 2 MiB) of header and
+body. A larger record batch is sent as row ranges, with dictionary columns re-encoded per range. Set
+it below the server's gRPC message limit with
+`encodeTableToFlightData(table, { maxFlightDataBytes })` or the third argument of
+`executePreparedUpdate`.
+
 ### Error Handling
 
 ```ts
