@@ -6,7 +6,8 @@ vi.mock("@connectrpc/connect", () => ({
 }))
 
 vi.mock("@connectrpc/connect-node", () => ({
-  createGrpcTransport: vi.fn(() => ({}))
+  createGrpcTransport: vi.fn(() => ({})),
+  Http2SessionManager: vi.fn()
 }))
 
 // Mock @bufbuild/protobuf for message creation
