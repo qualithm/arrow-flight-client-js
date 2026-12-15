@@ -105,10 +105,41 @@ export type FlightClientOptions = {
   headers?: Record<string, string>
 
   /**
-   * Request timeout in milliseconds.
+   * Deadline in milliseconds for each unary call (`getFlightInfo`,
+   * `pollFlightInfo`, `getSchema`) and for `handshake`. A call that runs past
+   * it rejects with a `FlightTimeoutError`. `0` turns the deadline off.
+   *
+   * Streaming calls (`doGet`, `doPut`, `doAction`, `listFlights`,
+   * `listActions`) take no default deadline, so a long transfer is never cut
+   * off; bound one with a per-call `signal` or `timeoutMs` in its
+   * `CallOptions`. The keepalive ping fails a stream whose connection stops
+   * answering.
    * @default 30000
    */
   timeoutMs?: number
+
+  /**
+   * How often, in milliseconds, the client pings a connection with calls in
+   * flight that has received nothing in that time. A ping unanswered within
+   * `pingTimeoutMs` closes the connection and fails its calls with a
+   * `FlightConnectionError`.
+   * @default 30000
+   */
+  pingIntervalMs?: number
+
+  /**
+   * How long, in milliseconds, to wait for a ping answer before closing the
+   * connection.
+   * @default 15000
+   */
+  pingTimeoutMs?: number
+
+  /**
+   * How long, in milliseconds, a connection with no calls stays open before
+   * the client closes it.
+   * @default 900000 (15 minutes)
+   */
+  idleConnectionTimeoutMs?: number
 
   /**
    * Authentication options.
@@ -184,7 +215,15 @@ export type FlightClientOptions = {
  * Resolved configuration with defaults applied.
  */
 export type ResolvedFlightClientOptions = Required<
-  Pick<FlightClientOptions, "url" | "timeoutMs" | "readMaxBytes">
+  Pick<
+    FlightClientOptions,
+    | "url"
+    | "timeoutMs"
+    | "readMaxBytes"
+    | "pingIntervalMs"
+    | "pingTimeoutMs"
+    | "idleConnectionTimeoutMs"
+  >
 > &
   Pick<
     FlightClientOptions,
@@ -203,6 +242,15 @@ export type ResolvedFlightClientOptions = Required<
  */
 export const DEFAULT_TIMEOUT_MS = 30_000
 
+/** Default interval between keepalive pings on a connection with calls in flight (30 seconds). */
+export const DEFAULT_PING_INTERVAL_MS = 30_000
+
+/** Default wait for a keepalive ping answer (15 seconds). */
+export const DEFAULT_PING_TIMEOUT_MS = 15_000
+
+/** Default time an unused connection stays open (15 minutes). */
+export const DEFAULT_IDLE_CONNECTION_TIMEOUT_MS = 15 * 60_000
+
 /**
  * Default cap on a single message read from the server (64 MiB).
  */
@@ -219,6 +267,9 @@ export function resolveOptions(options: FlightClientOptions): ResolvedFlightClie
     url: options.url,
     headers: options.headers ? { ...options.headers } : undefined,
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    pingIntervalMs: options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS,
+    pingTimeoutMs: options.pingTimeoutMs ?? DEFAULT_PING_TIMEOUT_MS,
+    idleConnectionTimeoutMs: options.idleConnectionTimeoutMs ?? DEFAULT_IDLE_CONNECTION_TIMEOUT_MS,
     auth: options.auth,
     authProvider: options.authProvider,
     tls: options.tls,
@@ -275,4 +326,23 @@ export type FlightAction = {
   type: string
   /** Optional action body containing serialised parameters. */
   body?: Uint8Array
+}
+
+/**
+ * Options for a single call.
+ */
+export type CallOptions = {
+  /**
+   * Cancels the call when aborted. The call rejects with a
+   * `FlightCancelledError`, including when the signal comes from
+   * `AbortSignal.timeout()`.
+   */
+  signal?: AbortSignal
+
+  /**
+   * Deadline for this call, in milliseconds. Past it the call rejects with a
+   * `FlightTimeoutError`. Overrides the client's `timeoutMs` on a unary call;
+   * on a streaming call it bounds the whole stream. `0` turns the deadline off.
+   */
+  timeoutMs?: number
 }
