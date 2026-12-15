@@ -1,3 +1,5 @@
+import type * as http2 from "node:http2"
+
 import { create, toBinary } from "@bufbuild/protobuf"
 import { type Client, Code, createClient } from "@connectrpc/connect"
 import { createGrpcTransport } from "@connectrpc/connect-node"
@@ -25,6 +27,7 @@ import {
   FlightServerError,
   FlightTimeoutError
 } from "./errors.js"
+import { WindowedSessionManager } from "./session-manager.js"
 import {
   type AuthOptions,
   type CallOptions,
@@ -53,6 +56,23 @@ function assertMessageLimit(name: string, value: number | undefined): void {
     !(Number.isInteger(value) && value >= 1 && value <= MAX_MESSAGE_BYTES)
   ) {
     throw new FlightError(`${name} must be an integer from 1 to ${String(MAX_MESSAGE_BYTES)}`)
+  }
+}
+
+/** The HTTP/2 default receive window, and the largest window the protocol allows. */
+const MIN_WINDOW_BYTES = 65_535
+const MAX_WINDOW_BYTES = 2 ** 31 - 1
+
+/**
+ * Checks a receive window size is one HTTP/2 allows and not below its default.
+ *
+ * @throws {FlightError} If the value is not an integer from 65535 to 2147483647
+ */
+function assertWindowSize(name: string, value: number): void {
+  if (!(Number.isInteger(value) && value >= MIN_WINDOW_BYTES && value <= MAX_WINDOW_BYTES)) {
+    throw new FlightError(
+      `${name} must be an integer from ${String(MIN_WINDOW_BYTES)} to ${String(MAX_WINDOW_BYTES)}`
+    )
   }
 }
 
@@ -135,8 +155,9 @@ export class FlightClient {
 
   /**
    * @param options - Client configuration
-   * @throws {FlightError} If `tls` is set and `url` is not an `https://` URL, or
-   * `readMaxBytes` or `writeMaxBytes` is not an integer from 1 to 4294967295
+   * @throws {FlightError} If `tls` is set and `url` is not an `https://` URL,
+   * `readMaxBytes` or `writeMaxBytes` is not an integer from 1 to 4294967295, or
+   * `connectionWindowBytes` or `streamWindowBytes` is not an integer from 65535 to 2147483647
    */
   constructor(options: FlightClientOptions) {
     this.#options = resolveOptions(options)
@@ -148,19 +169,27 @@ export class FlightClient {
     assertMessageLimit("readMaxBytes", this.#options.readMaxBytes)
     assertMessageLimit("writeMaxBytes", this.#options.writeMaxBytes)
 
-    // Build node options with TLS configuration if provided
-    const nodeOptions = this.#buildNodeOptions()
+    assertWindowSize("connectionWindowBytes", this.#options.connectionWindowBytes)
+    assertWindowSize("streamWindowBytes", this.#options.streamWindowBytes)
+
+    const sessionManager = new WindowedSessionManager(
+      this.#options.url,
+      {
+        pingIntervalMs: this.#options.pingIntervalMs,
+        pingTimeoutMs: this.#options.pingTimeoutMs,
+        idleConnectionTimeoutMs: this.#options.idleConnectionTimeoutMs
+      },
+      this.#buildNodeOptions(),
+      this.#options.connectionWindowBytes
+    )
 
     const transport = createGrpcTransport({
       baseUrl: this.#options.url,
-      nodeOptions,
+      sessionManager,
       readMaxBytes: this.#options.readMaxBytes,
       writeMaxBytes: this.#options.writeMaxBytes,
       sendCompression: this.#options.sendCompression,
-      acceptCompression: this.#options.acceptCompression,
-      pingIntervalMs: this.#options.pingIntervalMs,
-      pingTimeoutMs: this.#options.pingTimeoutMs,
-      idleConnectionTimeoutMs: this.#options.idleConnectionTimeoutMs
+      acceptCompression: this.#options.acceptCompression
     })
 
     this.#client = createClient(FlightService, transport)
@@ -554,9 +583,15 @@ export class FlightClient {
     return create(FlightDescriptorSchema, { type: 2, cmd: input.cmd }) // CMD = 2
   }
 
-  /** Builds Node.js HTTP/2 options including TLS configuration. */
-  #buildNodeOptions(): Record<string, unknown> {
-    const nodeOptions: Record<string, unknown> = { ...this.#options.nodeOptions }
+  /** Builds Node.js HTTP/2 options: the per-stream receive window and TLS configuration. */
+  #buildNodeOptions(): http2.ClientSessionOptions | http2.SecureClientSessionOptions {
+    const nodeOptions: Record<string, unknown> = {
+      ...this.#options.nodeOptions,
+      settings: {
+        ...this.#options.nodeOptions?.settings,
+        initialWindowSize: this.#options.streamWindowBytes
+      }
+    }
 
     // Apply TLS options if configured
     if (this.#options.tls) {
