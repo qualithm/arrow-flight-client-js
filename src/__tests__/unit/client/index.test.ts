@@ -44,5 +44,8 @@ describe("client barrel exports", () => {
     // Type-related constant exports
     expect(clientModule.DEFAULT_TIMEOUT_MS).toBe(30_000)
     expect(clientModule.DEFAULT_READ_MAX_BYTES).toBe(64 * 1024 * 1024)
+    expect(clientModule.DEFAULT_PING_INTERVAL_MS).toBe(30_000)
+    expect(clientModule.DEFAULT_PING_TIMEOUT_MS).toBe(15_000)
+    expect(clientModule.DEFAULT_IDLE_CONNECTION_TIMEOUT_MS).toBe(15 * 60_000)
   })
 })

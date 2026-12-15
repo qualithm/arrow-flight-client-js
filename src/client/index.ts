@@ -41,6 +41,7 @@ export type {
   AuthOptions,
   AuthProvider,
   BasicAuthCredentials,
+  CallOptions,
   FlightAction,
   FlightClientOptions,
   FlightCriteria,
@@ -49,5 +50,11 @@ export type {
   ResolvedFlightClientOptions,
   TlsOptions
 } from "./types.js"
-export { DEFAULT_READ_MAX_BYTES, DEFAULT_TIMEOUT_MS } from "./types.js"
+export {
+  DEFAULT_IDLE_CONNECTION_TIMEOUT_MS,
+  DEFAULT_PING_INTERVAL_MS,
+  DEFAULT_PING_TIMEOUT_MS,
+  DEFAULT_READ_MAX_BYTES,
+  DEFAULT_TIMEOUT_MS
+} from "./types.js"
 export type { Compression } from "@connectrpc/connect/protocol"
