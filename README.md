@@ -192,6 +192,20 @@ const client = createFlightClient({
 
 Both limits take an integer from 1 to 4294967295 and apply per message, not per stream.
 
+### Receive Windows
+
+HTTP/2 caps how much response data can be in flight before the client acknowledges it, both for each
+call and for the whole connection, which every concurrent call shares. Read throughput is bounded
+near one window per round trip, so the client raises both windows above the protocol's 64 KiB
+default. Larger windows let more unread data buffer in memory.
+
+| Option                  | Default             | Effect                             |
+| ----------------------- | ------------------- | ---------------------------------- |
+| `connectionWindowBytes` | `16777216` (16 MiB) | Receive window shared by all calls |
+| `streamWindowBytes`     | `16777216` (16 MiB) | Receive window for each call       |
+
+Both take an integer from 65535 to 2147483647.
+
 ### Deadlines and Keepalive
 
 `timeoutMs` is the deadline for each unary call (`getFlightInfo`, `pollFlightInfo`, `getSchema`) and

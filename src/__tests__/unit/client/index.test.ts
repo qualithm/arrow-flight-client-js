@@ -6,7 +6,8 @@ vi.mock("@connectrpc/connect", () => ({
 }))
 
 vi.mock("@connectrpc/connect-node", () => ({
-  createGrpcTransport: vi.fn(() => ({}))
+  createGrpcTransport: vi.fn(() => ({})),
+  Http2SessionManager: vi.fn()
 }))
 
 describe("client barrel exports", () => {
@@ -47,5 +48,6 @@ describe("client barrel exports", () => {
     expect(clientModule.DEFAULT_PING_INTERVAL_MS).toBe(30_000)
     expect(clientModule.DEFAULT_PING_TIMEOUT_MS).toBe(15_000)
     expect(clientModule.DEFAULT_IDLE_CONNECTION_TIMEOUT_MS).toBe(15 * 60_000)
+    expect(clientModule.DEFAULT_WINDOW_BYTES).toBe(16 * 1024 * 1024)
   })
 })

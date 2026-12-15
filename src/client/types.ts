@@ -177,6 +177,23 @@ export type FlightClientOptions = {
   nodeOptions?: http2.ClientSessionOptions | http2.SecureClientSessionOptions
 
   /**
+   * HTTP/2 receive window, in bytes, for each connection: how much response
+   * data all streams on a connection together may have in flight. Read
+   * throughput is capped near this many bytes per round trip, shared by
+   * every concurrent call. Must be an integer from 65535 to 2147483647.
+   * @default 16777216 (16 MiB)
+   */
+  connectionWindowBytes?: number
+
+  /**
+   * HTTP/2 receive window, in bytes, for each stream. Overrides
+   * `nodeOptions.settings.initialWindowSize`. Must be an integer from 65535
+   * to 2147483647.
+   * @default 16777216 (16 MiB)
+   */
+  streamWindowBytes?: number
+
+  /**
    * Largest single message, in bytes, the client accepts from the server.
    *
    * Checked against each message's length prefix before its body is buffered,
@@ -220,6 +237,8 @@ export type ResolvedFlightClientOptions = Required<
     | "url"
     | "timeoutMs"
     | "readMaxBytes"
+    | "connectionWindowBytes"
+    | "streamWindowBytes"
     | "pingIntervalMs"
     | "pingTimeoutMs"
     | "idleConnectionTimeoutMs"
@@ -251,6 +270,9 @@ export const DEFAULT_PING_TIMEOUT_MS = 15_000
 /** Default time an unused connection stays open (15 minutes). */
 export const DEFAULT_IDLE_CONNECTION_TIMEOUT_MS = 15 * 60_000
 
+/** Default HTTP/2 receive window for each connection and each stream (16 MiB). */
+export const DEFAULT_WINDOW_BYTES = 16 * 1024 * 1024
+
 /**
  * Default cap on a single message read from the server (64 MiB).
  */
@@ -275,6 +297,8 @@ export function resolveOptions(options: FlightClientOptions): ResolvedFlightClie
     tls: options.tls,
     nodeOptions: options.nodeOptions,
     readMaxBytes: options.readMaxBytes ?? DEFAULT_READ_MAX_BYTES,
+    connectionWindowBytes: options.connectionWindowBytes ?? DEFAULT_WINDOW_BYTES,
+    streamWindowBytes: options.streamWindowBytes ?? DEFAULT_WINDOW_BYTES,
     writeMaxBytes: options.writeMaxBytes,
     sendCompression: options.sendCompression,
     acceptCompression: options.acceptCompression
