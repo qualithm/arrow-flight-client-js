@@ -50,6 +50,11 @@ vi.mock("@connectrpc/connect-node", () => ({
   createGrpcTransport: mockCreateGrpcTransport
 }))
 
+const mockSessionManager = vi.fn()
+vi.mock("../../../client/session-manager.js", () => ({
+  WindowedSessionManager: mockSessionManager
+}))
+
 // Mock @bufbuild/protobuf for message creation
 vi.mock("@bufbuild/protobuf", () => ({
   create: vi.fn((_schema, init) => init),
@@ -106,19 +111,22 @@ describe("FlightClient", () => {
       )
     })
 
-    it("builds the transport with keepalive defaults", () => {
+    it("builds the session manager with keepalive and window defaults", () => {
       new FlightClient({ url: "http://localhost:8815" })
 
-      expect(mockCreateGrpcTransport).toHaveBeenCalledWith(
-        expect.objectContaining({
+      expect(mockSessionManager).toHaveBeenCalledWith(
+        "http://localhost:8815",
+        {
           pingIntervalMs: 30_000,
           pingTimeoutMs: 15_000,
           idleConnectionTimeoutMs: 15 * 60_000
-        })
+        },
+        expect.anything(),
+        16 * 1024 * 1024
       )
     })
 
-    it("builds the transport with configured keepalive options", () => {
+    it("builds the session manager with configured keepalive options", () => {
       new FlightClient({
         url: "http://localhost:8815",
         pingIntervalMs: 1000,
@@ -126,12 +134,67 @@ describe("FlightClient", () => {
         idleConnectionTimeoutMs: 2000
       })
 
-      expect(mockCreateGrpcTransport).toHaveBeenCalledWith(
-        expect.objectContaining({
+      expect(mockSessionManager).toHaveBeenCalledWith(
+        "http://localhost:8815",
+        {
           pingIntervalMs: 1000,
           pingTimeoutMs: 500,
           idleConnectionTimeoutMs: 2000
-        })
+        },
+        expect.anything(),
+        16 * 1024 * 1024
+      )
+    })
+  })
+
+  describe("receive windows", () => {
+    it("raises the stream window by default and keeps other session settings", () => {
+      new FlightClient({
+        url: "http://localhost:8815",
+        nodeOptions: { settings: { enablePush: false, initialWindowSize: 1 } }
+      })
+
+      expect(mockSessionManager).toHaveBeenCalledWith(
+        "http://localhost:8815",
+        expect.anything(),
+        expect.objectContaining({
+          settings: { enablePush: false, initialWindowSize: 16 * 1024 * 1024 }
+        }),
+        16 * 1024 * 1024
+      )
+    })
+
+    it("passes configured window sizes to the session manager", () => {
+      new FlightClient({
+        url: "http://localhost:8815",
+        connectionWindowBytes: 1_000_000,
+        streamWindowBytes: 200_000
+      })
+
+      expect(mockSessionManager).toHaveBeenCalledWith(
+        "http://localhost:8815",
+        expect.anything(),
+        expect.objectContaining({ settings: { initialWindowSize: 200_000 } }),
+        1_000_000
+      )
+    })
+
+    it("hands the session manager to the transport", () => {
+      new FlightClient({ url: "http://localhost:8815" })
+
+      expect(mockCreateGrpcTransport).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionManager: expect.anything() })
+      )
+    })
+
+    it.each([
+      ["connectionWindowBytes", 65_534],
+      ["connectionWindowBytes", 2 ** 31],
+      ["streamWindowBytes", 1.5e5 + 0.5],
+      ["streamWindowBytes", 0]
+    ])("refuses %s of %d", (name, value) => {
+      expect(() => new FlightClient({ url: "http://localhost:8815", [name]: value })).toThrow(
+        `${name} must be an integer from 65535 to 2147483647`
       )
     })
   })
@@ -1075,13 +1138,14 @@ describe("FlightClient", () => {
         }
       })
 
-      expect(mockCreateGrpcTransport).toHaveBeenCalledWith(
+      expect(mockSessionManager).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.anything(),
         expect.objectContaining({
-          nodeOptions: expect.objectContaining({
-            cert: "cert-data",
-            key: "key-data"
-          })
-        })
+          cert: "cert-data",
+          key: "key-data"
+        }),
+        expect.anything()
       )
     })
 
@@ -1093,12 +1157,13 @@ describe("FlightClient", () => {
         }
       })
 
-      expect(mockCreateGrpcTransport).toHaveBeenCalledWith(
+      expect(mockSessionManager).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.anything(),
         expect.objectContaining({
-          nodeOptions: expect.objectContaining({
-            ca: "ca-data"
-          })
-        })
+          ca: "ca-data"
+        }),
+        expect.anything()
       )
     })
 
@@ -1110,12 +1175,13 @@ describe("FlightClient", () => {
         }
       })
 
-      expect(mockCreateGrpcTransport).toHaveBeenCalledWith(
+      expect(mockSessionManager).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.anything(),
         expect.objectContaining({
-          nodeOptions: expect.objectContaining({
-            passphrase: "secret"
-          })
-        })
+          passphrase: "secret"
+        }),
+        expect.anything()
       )
     })
 
@@ -1127,12 +1193,13 @@ describe("FlightClient", () => {
         }
       })
 
-      expect(mockCreateGrpcTransport).toHaveBeenCalledWith(
+      expect(mockSessionManager).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.anything(),
         expect.objectContaining({
-          nodeOptions: expect.objectContaining({
-            rejectUnauthorized: false
-          })
-        })
+          rejectUnauthorized: false
+        }),
+        expect.anything()
       )
     })
 
@@ -1144,12 +1211,13 @@ describe("FlightClient", () => {
         }
       })
 
-      expect(mockCreateGrpcTransport).toHaveBeenCalledWith(
-        expect.objectContaining({
-          nodeOptions: expect.not.objectContaining({
-            passphrase: ""
-          })
-        })
+      expect(mockSessionManager).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.anything(),
+        expect.not.objectContaining({
+          passphrase: ""
+        }),
+        expect.anything()
       )
     })
 
@@ -1162,13 +1230,14 @@ describe("FlightClient", () => {
         }
       })
 
-      expect(mockCreateGrpcTransport).toHaveBeenCalledWith(
+      expect(mockSessionManager).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.anything(),
         expect.objectContaining({
-          nodeOptions: expect.objectContaining({
-            timeout: 5000,
-            cert: "cert-data"
-          })
-        })
+          timeout: 5000,
+          cert: "cert-data"
+        }),
+        expect.anything()
       )
     })
 

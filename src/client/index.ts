@@ -55,6 +55,7 @@ export {
   DEFAULT_PING_INTERVAL_MS,
   DEFAULT_PING_TIMEOUT_MS,
   DEFAULT_READ_MAX_BYTES,
-  DEFAULT_TIMEOUT_MS
+  DEFAULT_TIMEOUT_MS,
+  DEFAULT_WINDOW_BYTES
 } from "./types.js"
 export type { Compression } from "@connectrpc/connect/protocol"
