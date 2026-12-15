@@ -90,14 +90,136 @@ describe("FlightClient", () => {
       expect(client.closed).toBe(false)
     })
 
-    it("creates client with all options", () => {
+    it("applies timeoutMs as the deadline on unary calls", async () => {
+      mockGetFlightInfo.mockResolvedValue({})
       const client = new FlightClient({
         url: "https://flight.example.com:8815",
         headers: { Authorization: "Bearer token" },
         timeoutMs: 60000
       })
 
-      expect(client.url).toBe("https://flight.example.com:8815")
+      await client.getFlightInfo({ type: "path", path: ["test"] })
+
+      expect(mockGetFlightInfo).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ timeoutMs: 60000 })
+      )
+    })
+
+    it("builds the transport with keepalive defaults", () => {
+      new FlightClient({ url: "http://localhost:8815" })
+
+      expect(mockCreateGrpcTransport).toHaveBeenCalledWith(
+        expect.objectContaining({
+          pingIntervalMs: 30_000,
+          pingTimeoutMs: 15_000,
+          idleConnectionTimeoutMs: 15 * 60_000
+        })
+      )
+    })
+
+    it("builds the transport with configured keepalive options", () => {
+      new FlightClient({
+        url: "http://localhost:8815",
+        pingIntervalMs: 1000,
+        pingTimeoutMs: 500,
+        idleConnectionTimeoutMs: 2000
+      })
+
+      expect(mockCreateGrpcTransport).toHaveBeenCalledWith(
+        expect.objectContaining({
+          pingIntervalMs: 1000,
+          pingTimeoutMs: 500,
+          idleConnectionTimeoutMs: 2000
+        })
+      )
+    })
+  })
+
+  describe("call deadlines", () => {
+    it("sets no deadline on a unary call when timeoutMs is 0", async () => {
+      mockGetSchema.mockResolvedValue({})
+      const client = new FlightClient({ url: "http://localhost:8815", timeoutMs: 0 })
+
+      await client.getSchema({ type: "path", path: ["test"] })
+
+      expect(mockGetSchema).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ timeoutMs: undefined })
+      )
+    })
+
+    it("lets a per-call timeoutMs and signal override the client deadline", async () => {
+      mockPollFlightInfo.mockResolvedValue({})
+      const client = new FlightClient({ url: "http://localhost:8815" })
+      const { signal } = new AbortController()
+
+      await client.pollFlightInfo({ type: "path", path: ["test"] }, { timeoutMs: 5, signal })
+
+      expect(mockPollFlightInfo).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ timeoutMs: 5, signal })
+      )
+    })
+
+    it("sets no default deadline on streaming calls", async () => {
+      mockListFlights.mockReturnValue(asyncIterable([]))
+      mockListActions.mockReturnValue(asyncIterable([]))
+      mockDoAction.mockReturnValue(asyncIterable([]))
+      const client = new FlightClient({ url: "http://localhost:8815" })
+
+      for await (const _ of client.listFlights()) {
+        // drain
+      }
+      for await (const _ of client.listActions()) {
+        // drain
+      }
+      for await (const _ of client.doAction({ type: "x" })) {
+        // drain
+      }
+
+      for (const mock of [mockListFlights, mockListActions, mockDoAction]) {
+        expect(mock).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({ timeoutMs: undefined })
+        )
+      }
+    })
+
+    it("reports the per-call deadline that applied on a stream", async () => {
+      mockDoPut.mockImplementation(() => ({
+        [Symbol.asyncIterator]: () => ({
+          next: async () =>
+            Promise.reject(new ConnectError("the operation timed out", Code.DeadlineExceeded))
+        })
+      }))
+      const client = new FlightClient({ url: "http://localhost:8815" })
+
+      const error: unknown = await (async () => {
+        for await (const _ of client.doPut(asyncIterable([]), { timeoutMs: 750 })) {
+          // drain
+        }
+      })().catch((e: unknown) => e)
+
+      expect(error).toBeInstanceOf(FlightTimeoutError)
+      expect(error).toMatchObject({ timeoutMs: 750 })
+    })
+
+    it("reports 0 for a deadline the server enforced on a call with none", async () => {
+      mockDoGet.mockImplementation(() => ({
+        [Symbol.asyncIterator]: () => ({
+          next: async () => Promise.reject(new ConnectError("deadline", Code.DeadlineExceeded))
+        })
+      }))
+      const client = new FlightClient({ url: "http://localhost:8815" })
+
+      const error: unknown = await (async () => {
+        for await (const _ of client.doGet({ ticket: new Uint8Array([1]) })) {
+          // drain
+        }
+      })().catch((e: unknown) => e)
+
+      expect(error).toMatchObject({ timeoutMs: 0 })
     })
   })
 

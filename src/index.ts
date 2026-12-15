@@ -37,13 +37,20 @@ export {
 } from "./client/index.js"
 
 // Constants
-export { DEFAULT_READ_MAX_BYTES, DEFAULT_TIMEOUT_MS } from "./client/index.js"
+export {
+  DEFAULT_IDLE_CONNECTION_TIMEOUT_MS,
+  DEFAULT_PING_INTERVAL_MS,
+  DEFAULT_PING_TIMEOUT_MS,
+  DEFAULT_READ_MAX_BYTES,
+  DEFAULT_TIMEOUT_MS
+} from "./client/index.js"
 
 // Client types
 export type {
   AuthOptions,
   AuthProvider,
   BasicAuthCredentials,
+  CallOptions,
   Compression,
   DecodedFlightData,
   ExecuteQueryOptions,

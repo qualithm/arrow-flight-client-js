@@ -58,12 +58,15 @@ export class FlightAuthError extends FlightError {
 }
 
 /**
- * Error thrown when a request times out.
+ * Error thrown when a call runs past its deadline.
  */
 export class FlightTimeoutError extends FlightError {
   /** Error name for identification. */
   override readonly name: string = "FlightTimeoutError"
-  /** Timeout duration in milliseconds that was exceeded. */
+  /**
+   * The call's deadline in milliseconds, or 0 when the server reported the
+   * deadline exceeded on a call the client set none for.
+   */
   readonly timeoutMs: number
 
   constructor(message: string, timeoutMs: number, cause?: unknown) {
