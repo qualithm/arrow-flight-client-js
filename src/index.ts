@@ -20,6 +20,7 @@ export {
   FlightDecodeError,
   FlightError,
   FlightMessageSizeError,
+  FlightPermissionError,
   FlightServerError,
   FlightTimeoutError
 } from "./client/index.js"
