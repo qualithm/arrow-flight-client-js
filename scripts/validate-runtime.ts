@@ -8,6 +8,9 @@
  * in Bun, Node.js and Deno. Deno resolves only from that project's
  * node_modules, never from the registry.
  *
+ * Then installs the tarball with npm, as a consumer would, next to the newest
+ * release each peer range allows, and repeats the check in Node.js.
+ *
  * Run after `bun run build` with: bun run scripts/validate-runtime.ts
  */
 
@@ -169,7 +172,7 @@ for (const [name, version] of Object.entries(expected)) {
     console.log(\`resolved \${name}@\${actual}\`);
   } else {
     failed++;
-    console.error(\`FAIL: \${name} resolved to \${actual}, bun.lock pins \${version}\`);
+    console.error(\`FAIL: \${name} resolved to \${actual}, expected \${version}\`);
   }
 }
 
@@ -311,7 +314,7 @@ async function installPackedBuild(
   root: string,
   tmpDir: string,
   projectDir: string
-): Promise<{ packageName: string; expected: Record<string, string> }> {
+): Promise<{ packageName: string; tarball: string; expected: Record<string, string> }> {
   const pkg = JSON.parse(await readFile(join(root, "package.json"), "utf8")) as PackageJson
   const lock = Bun.JSONC.parse(await readFile(join(root, "bun.lock"), "utf8")) as BunLock
   const pinned = lockedRuntimeClosure(pkg, lock)
@@ -357,7 +360,47 @@ async function installPackedBuild(
 
   const direct = [...Object.keys(pkg.dependencies ?? {}), ...Object.keys(peers)]
   const expected = Object.fromEntries(direct.map((name) => [name, pinned.get(name) ?? ""]))
-  return { packageName: pkg.name, expected }
+  return { packageName: pkg.name, tarball, expected }
+}
+
+/**
+ * Installs the tarball into `projectDir` with npm, next to the newest release
+ * each peer range allows. npm refuses the install if a range excludes it.
+ *
+ * @returns the installed version of each peer dependency
+ */
+async function installWithNewestPeers(
+  root: string,
+  tarball: string,
+  projectDir: string
+): Promise<Record<string, string>> {
+  const pkg = JSON.parse(await readFile(join(root, "package.json"), "utf8")) as PackageJson
+  const peers: Record<string, string> = {}
+  for (const [name, range] of Object.entries(pkg.peerDependencies ?? {})) {
+    const major = /\d+/.exec(range)?.[0] ?? "latest"
+    const output = await runChecked("npm", ["view", `${name}@${major}`, "version", "--json"], root)
+    const versions = JSON.parse(output) as string | string[]
+    peers[name] = Array.isArray(versions) ? (versions.at(-1) ?? "") : versions
+  }
+
+  await mkdir(projectDir)
+  await writeFile(
+    join(projectDir, "package.json"),
+    JSON.stringify({ name: "validate-newest-peers", private: true, type: "module" })
+  )
+  await runChecked(
+    "npm",
+    [
+      "install",
+      "--ignore-scripts",
+      "--no-audit",
+      "--no-fund",
+      tarball,
+      ...Object.entries(peers).map(([name, version]) => `${name}@${version}`)
+    ],
+    projectDir
+  )
+  return peers
 }
 
 // ── Main ──────────────────────────────────────────────────────────────
@@ -394,7 +437,11 @@ async function main(): Promise<void> {
 
   try {
     const projectDir = join(tmpDir, "project")
-    const { packageName, expected } = await installPackedBuild(process.cwd(), tmpDir, projectDir)
+    const { packageName, tarball, expected } = await installPackedBuild(
+      process.cwd(),
+      tmpDir,
+      projectDir
+    )
     console.log(`Installed the packed ${packageName} with bun.lock versions:`)
     for (const [name, version] of Object.entries(expected)) {
       console.log(`  ${name}@${version}`)
@@ -421,6 +468,19 @@ async function main(): Promise<void> {
         failed++
       }
       console.log(`  ${result.output.split("\n").join("\n  ")}`)
+    }
+
+    const peersDir = join(tmpDir, "newest-peers")
+    const peers = await installWithNewestPeers(process.cwd(), tarball, peersDir)
+    const peersTest = join(peersDir, "test.mjs")
+    await writeFile(peersTest, getTestCode(packageName, peers))
+    const result = await run("node", [peersTest], peersDir)
+    console.log(`npm install with the newest peers: ${result.success ? "✓ PASS" : "✗ FAIL"}`)
+    console.log(`  ${result.output.split("\n").join("\n  ")}`)
+    if (result.success) {
+      passed++
+    } else {
+      failed++
     }
 
     console.log("-".repeat(40))
