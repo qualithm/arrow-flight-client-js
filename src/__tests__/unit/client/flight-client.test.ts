@@ -6,6 +6,7 @@ import {
   FlightConnectionError,
   FlightError,
   FlightMessageSizeError,
+  FlightPermissionError,
   FlightServerError,
   FlightTimeoutError
 } from "../../../client/errors.js"
@@ -1126,15 +1127,21 @@ describe("FlightClient", () => {
       )
     })
 
-    it("wraps PERMISSION_DENIED errors as FlightAuthError", async () => {
-      const authError = new ConnectError("permission denied", Code.PermissionDenied)
-      mockGetFlightInfo.mockRejectedValue(authError)
+    it("wraps PERMISSION_DENIED errors as FlightPermissionError, not FlightAuthError", async () => {
+      const denied = new ConnectError("permission denied", Code.PermissionDenied)
+      mockGetFlightInfo.mockRejectedValue(denied)
 
       const client = new FlightClient({ url: "http://localhost:8815" })
+      const error: unknown = await client
+        .getFlightInfo({ type: "path", path: ["test"] })
+        .catch((caught: unknown) => caught)
 
-      await expect(client.getFlightInfo({ type: "path", path: ["test"] })).rejects.toThrow(
-        FlightAuthError
-      )
+      expect(error).toBeInstanceOf(FlightPermissionError)
+      expect(error).not.toBeInstanceOf(FlightAuthError)
+      expect(error).toMatchObject({
+        message: "getFlightInfo failed: [permission_denied] permission denied",
+        cause: denied
+      })
     })
   })
 
@@ -1625,6 +1632,40 @@ describe("FlightClient", () => {
       expect(mockGetFlightInfo).toHaveBeenCalledTimes(2)
       expect(authHeaderOf(mockGetFlightInfo, 0)).toBe("Bearer stale")
       expect(authHeaderOf(mockGetFlightInfo, 1)).toBe("Bearer rotated")
+    })
+
+    it("neither refreshes nor retries a call the server does not permit", async () => {
+      const provider = vi.fn(() => ({
+        type: "basic" as const,
+        credentials: { username: "u", password: "p" }
+      }))
+      mockHandshake.mockReturnValue(
+        asyncIterable([{ protocolVersion: 0n, payload: new TextEncoder().encode("session") }])
+      )
+      const denied = new ConnectError("write access required", Code.PermissionDenied)
+      mockGetFlightInfo.mockRejectedValue(denied)
+      // eslint-disable-next-line require-yield -- refused before any message
+      mockDoGet.mockImplementation(async function* () {
+        await Promise.resolve()
+        throw denied
+      })
+
+      const client = new FlightClient({ url: "http://localhost:8815", authProvider: provider })
+      await expect(client.getFlightInfo({ type: "path", path: ["t"] })).rejects.toBeInstanceOf(
+        FlightPermissionError
+      )
+      await expect(
+        (async () => {
+          for await (const _ of client.doGet({ ticket: new Uint8Array([1]) })) {
+            // drain
+          }
+        })()
+      ).rejects.toBeInstanceOf(FlightPermissionError)
+
+      expect(mockGetFlightInfo).toHaveBeenCalledTimes(1)
+      expect(mockDoGet).toHaveBeenCalledTimes(1)
+      expect(provider).toHaveBeenCalledTimes(1)
+      expect(mockHandshake).toHaveBeenCalledTimes(1)
     })
 
     it("re-runs the handshake for basic credentials", async () => {

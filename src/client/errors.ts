@@ -43,7 +43,12 @@ export class FlightConnectionError extends FlightError {
 }
 
 /**
- * Error thrown when authentication fails.
+ * Error thrown when the server does not accept the client's credentials
+ * (`UNAUTHENTICATED`), or the client cannot obtain any. With an `authProvider`,
+ * the client has already refreshed them and retried where it can.
+ *
+ * A server that knows who is calling but refuses the call answers with a
+ * `FlightPermissionError` instead.
  */
 export class FlightAuthError extends FlightError {
   /** Error name for identification. */
@@ -54,6 +59,23 @@ export class FlightAuthError extends FlightError {
    */
   static override isError(error: unknown): error is FlightAuthError {
     return error instanceof FlightAuthError
+  }
+}
+
+/**
+ * Error thrown when the server accepts the client's credentials but does not
+ * allow the call (`PERMISSION_DENIED`). Fresh credentials for the same identity
+ * would not change the answer, so the client neither refreshes nor retries.
+ */
+export class FlightPermissionError extends FlightError {
+  /** Error name for identification. */
+  override readonly name: string = "FlightPermissionError"
+
+  /**
+   * Type guard to check if an error is a FlightPermissionError.
+   */
+  static override isError(error: unknown): error is FlightPermissionError {
+    return error instanceof FlightPermissionError
   }
 }
 
