@@ -19,7 +19,7 @@ import {
   FlightDataSchema,
   FlightDescriptor_DescriptorType
 } from "../../gen/arrow/flight/Flight_pb"
-import { config, isFlightAvailable } from "./config"
+import { config, serverAvailable } from "./config"
 
 /** Convert path segments to a FlightDescriptor. */
 function pathDescriptor(...path: string[]): FlightDescriptorInput {
@@ -50,10 +50,6 @@ async function* withDescriptor(
     }
   }
 }
-
-// Probed once at module load so the skip is explicit in the run summary
-// rather than a silent pass with zero assertions.
-const serverAvailable = await isFlightAvailable()
 
 describe.skipIf(!serverAvailable)("Data Operations Integration", () => {
   let client: FlightClient

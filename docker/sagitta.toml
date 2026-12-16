@@ -1,0 +1,4 @@
+listen_addr = "0.0.0.0:50051"
+enable_test_fixtures = true
+enable_test_users = true
+enable_demo_rpcs = true
