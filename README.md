@@ -139,7 +139,9 @@ const client = createFlightClient({
 
 The resolved credential is cached, so the provider is not consulted per request. A rejected call is
 retried once with fresh credentials; if it is rejected again the error is surfaced. Concurrent
-rejections share a single refresh.
+rejections share a single refresh. Only `UNAUTHENTICATED` counts as a rejection: a
+`PERMISSION_DENIED` answer rejects at once with a `FlightPermissionError`, since fresh credentials
+for the same identity would not change it.
 
 Two calls are not retried: `doPut`, because its input stream has already been partly consumed and
 cannot be replayed, and any server stream that had already delivered a message before the rejection,
@@ -331,6 +333,7 @@ import {
   FlightAuthError,
   FlightCancelledError,
   FlightMessageSizeError,
+  FlightPermissionError,
   FlightServerError,
   FlightTimeoutError
 } from "@qualithm/arrow-flight-client"
@@ -346,6 +349,8 @@ try {
     console.error("call cancelled:", error.message)
   } else if (FlightAuthError.isError(error)) {
     console.error("authentication failed:", error.message)
+  } else if (FlightPermissionError.isError(error)) {
+    console.error("not allowed:", error.message)
   } else if (FlightMessageSizeError.isError(error)) {
     console.error(`message over ${error.limit} (${error.limitBytes} bytes):`, error.message)
   } else if (FlightServerError.isError(error)) {
@@ -361,6 +366,8 @@ try {
 | `FlightConnectionError` | The server is unreachable: refused, reset or unresolvable connection, or a gRPC `UNAVAILABLE` status |
 | `FlightTimeoutError`    | The call's deadline passed (`DEADLINE_EXCEEDED`)                                                     |
 | `FlightCancelledError`  | The call was cancelled (`CANCELLED`), or the client is closed                                        |
+| `FlightAuthError`       | The credentials were refused (`UNAUTHENTICATED`) or could not be obtained                            |
+| `FlightPermissionError` | The credentials were accepted but the call is not allowed (`PERMISSION_DENIED`)                      |
 | `FlightServerError`     | A server status no other class covers; `code` holds its lowercase name, such as `not_found`          |
 
 Each error keeps the underlying `ConnectError` as `cause`.

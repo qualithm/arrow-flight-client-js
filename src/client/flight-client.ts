@@ -24,6 +24,7 @@ import {
   FlightConnectionError,
   FlightError,
   FlightMessageSizeError,
+  FlightPermissionError,
   FlightServerError,
   FlightTimeoutError
 } from "./errors.js"
@@ -843,12 +844,12 @@ export class FlightClient implements AsyncDisposable {
       // matches and silently disables the auth-rejection re-handshake.
       const connectError = error as Error & { code: unknown; rawMessage?: string }
 
-      // Check for authentication-related errors
-      if (
-        connectError.code === Code.Unauthenticated ||
-        connectError.code === Code.PermissionDenied
-      ) {
+      if (connectError.code === Code.Unauthenticated) {
         return new FlightAuthError(`${operation} failed: ${connectError.message}`, error)
+      }
+      // A verdict on a valid identity, so never a reason to refresh credentials
+      if (connectError.code === Code.PermissionDenied) {
+        return new FlightPermissionError(`${operation} failed: ${connectError.message}`, error)
       }
 
       const transportError = this.#wrapTransportError(connectError, operation, timeoutMs)

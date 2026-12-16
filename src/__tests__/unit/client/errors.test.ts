@@ -7,6 +7,7 @@ import {
   FlightDecodeError,
   FlightError,
   FlightMessageSizeError,
+  FlightPermissionError,
   FlightServerError,
   FlightTimeoutError
 } from "../../../client/errors.js"
@@ -293,5 +294,15 @@ describe("FlightMessageSizeError", () => {
       FlightMessageSizeError.isError(new FlightMessageSizeError("x", "writeMaxBytes", 1))
     ).toBe(true)
     expect(FlightMessageSizeError.isError(new FlightError("x"))).toBe(false)
+  })
+})
+
+describe("FlightPermissionError", () => {
+  it("is a FlightError that is not a FlightAuthError", () => {
+    const error = new FlightPermissionError("not allowed")
+    expect(error.name).toBe("FlightPermissionError")
+    expect(FlightPermissionError.isError(error)).toBe(true)
+    expect(FlightError.isError(error)).toBe(true)
+    expect(FlightAuthError.isError(error)).toBe(false)
   })
 })
