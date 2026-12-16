@@ -14,6 +14,7 @@ import {
   type Transaction
 } from "../../client"
 import { config, serverAvailable } from "./config"
+import { newId, removeAddedRows, valuesOf } from "./rows"
 
 /** The error the server refuses to begin a transaction with, if it does. */
 async function transactionRefusal(): Promise<unknown> {
@@ -56,7 +57,8 @@ describe.skipIf(!serverAvailable || unsupported)("Transactions Integration", () 
     await client.authenticate()
   })
 
-  afterAll(() => {
+  afterAll(async () => {
+    await removeAddedRows(client)
     client.close()
   })
 
@@ -78,7 +80,6 @@ describe.skipIf(!serverAvailable || unsupported)("Transactions Integration", () 
     it("begins a transaction", async () => {
       transaction = await client.beginTransaction()
 
-      expect(transaction.id).toBeDefined()
       expect(transaction.id.length).toBeGreaterThan(0)
     })
 
@@ -86,8 +87,6 @@ describe.skipIf(!serverAvailable || unsupported)("Transactions Integration", () 
       const transaction1 = await client.beginTransaction()
       const transaction2 = await client.beginTransaction()
 
-      expect(transaction1.id).toBeDefined()
-      expect(transaction2.id).toBeDefined()
       // Transaction IDs should be unique
       expect(transaction1.id.toString()).not.toBe(transaction2.id.toString())
 
@@ -112,38 +111,41 @@ describe.skipIf(!serverAvailable || unsupported)("Transactions Integration", () 
       await client.rollback(transaction)
     })
 
-    it("commits a transaction with pending updates", async () => {
+    it("keeps the updates of a transaction it commits", async () => {
+      const id = newId()
       const transaction = await client.beginTransaction()
 
-      // Execute updates within the transaction
-      const result1 = await client.executeUpdate(
-        `INSERT INTO ${config.tables.integers} (id, value) VALUES (997, 1)`,
+      const inserted = await client.executeUpdate(
+        `INSERT INTO ${config.tables.integers} (id, value) VALUES (${String(id)}, 1)`,
         { transactionId: transaction.id }
       )
-      expect(result1.recordCount).toBeGreaterThanOrEqual(-1n)
-
-      const result2 = await client.executeUpdate(
-        `UPDATE ${config.tables.integers} SET value = 42 WHERE id = 997`,
+      expect(inserted.recordCount).toBe(1n)
+      const updated = await client.executeUpdate(
+        `UPDATE ${config.tables.integers} SET value = 42 WHERE id = ${String(id)}`,
         { transactionId: transaction.id }
       )
-      expect(result2.recordCount).toBeGreaterThanOrEqual(-1n)
-
-      // Commit should succeed
+      expect(updated.recordCount).toBe(1n)
       await client.commit(transaction)
+
+      expect(await valuesOf(client, id)).toEqual([42n])
     })
 
-    it("rolls back a transaction with pending updates", async () => {
+    it("discards the updates of a transaction it rolls back", async () => {
+      // A row of its own, so that a rollback that commits costs no fixture
+      const id = newId()
+      await client.executeUpdate(
+        `INSERT INTO ${config.tables.integers} (id, value) VALUES (${String(id)}, 1)`
+      )
       const transaction = await client.beginTransaction()
 
-      // Execute updates within the transaction
-      const result = await client.executeUpdate(
-        `DELETE FROM ${config.tables.integers} WHERE id = 1`,
+      const deleted = await client.executeUpdate(
+        `DELETE FROM ${config.tables.integers} WHERE id = ${String(id)}`,
         { transactionId: transaction.id }
       )
-      expect(result.recordCount).toBeGreaterThanOrEqual(-1n)
-
-      // Rollback should succeed and discard the pending delete
+      expect(deleted.recordCount).toBe(1n)
       await client.rollback(transaction)
+
+      expect(await valuesOf(client, id)).toEqual([1n])
     })
   })
 
