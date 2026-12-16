@@ -243,6 +243,10 @@ A query bounded by a signal, `AbortSignal.timeout()` included, rejects with a
 `getQueryInfo` take a `signal`; prepared statements and metadata queries use only the client's
 `timeoutMs` and the keepalive.
 
+A server can limit how many calls one connection carries at once. Calls over its limit wait, in
+order, until another finishes; a stream counts until it ends or you leave it. A call the server
+still refuses to start is sent once more, then rejects with a `FlightConnectionError`.
+
 While calls are in flight, the client pings a connection that has received nothing for
 `pingIntervalMs`, and closes it if the ping goes unanswered for `pingTimeoutMs`. Its calls then
 reject with a `FlightConnectionError`, so a connection that stops answering fails a stream instead

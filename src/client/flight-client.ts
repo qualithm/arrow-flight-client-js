@@ -30,7 +30,7 @@ import {
   type FlightStatusDetail,
   FlightTimeoutError
 } from "./errors.js"
-import { WindowedSessionManager } from "./session-manager.js"
+import { ClientSessionManager } from "./session-manager.js"
 import {
   type AuthOptions,
   type AuthProvider,
@@ -110,25 +110,61 @@ function statusDetails({ details }: ConnectError): FlightStatusDetail[] {
 /** Node error codes that mean the connection itself was lost or refused. */
 const CONNECTION_LOSS_CODES = new Set(["ECONNRESET", "ECONNREFUSED", "EPIPE"])
 
-/**
- * Whether an aborted call's cause chain shows the connection dropped (a reset
- * socket or a refused stream) rather than a server-chosen abort.
- */
-function isConnectionLoss(error: unknown): boolean {
-  const seen = new Set<unknown>()
+/** The errors in a cause chain, outermost first. */
+function causeChain(error: unknown): (Error & { code?: unknown })[] {
+  const chain: Error[] = []
   let current = error
-  while (current instanceof Error && !seen.has(current)) {
-    seen.add(current)
-    const { code } = current as Error & { code?: unknown }
-    if (typeof code === "string" && CONNECTION_LOSS_CODES.has(code)) {
-      return true
-    }
-    if (current.message.includes("REFUSED_STREAM")) {
-      return true
-    }
+  while (current instanceof Error && !chain.includes(current)) {
+    chain.push(current)
     current = current.cause
   }
-  return false
+  return chain
+}
+
+/** Whether an aborted call's cause chain shows a reset or refused socket rather than a server-chosen abort. */
+function isConnectionLoss(error: unknown): boolean {
+  return causeChain(error).some(
+    ({ code }) => typeof code === "string" && CONNECTION_LOSS_CODES.has(code)
+  )
+}
+
+/**
+ * Whether the server refused a call's stream. HTTP/2 guarantees it did no work
+ * on one (RFC 9113, section 8.7), so the call is safe to send again.
+ */
+function isRefusedStream(error: unknown): boolean {
+  return causeChain(error).some(({ message }) =>
+    /error code (NGHTTP2_)?REFUSED_STREAM/.test(message)
+  )
+}
+
+/** Runs a unary call, sending it once more if the server refuses its stream. */
+async function resendRefused<T>(call: () => Promise<T>): Promise<T> {
+  try {
+    return await call()
+  } catch (error) {
+    if (!isRefusedStream(error)) {
+      throw error
+    }
+    return call()
+  }
+}
+
+/** Runs a server-streaming call, sending it once more if the server refuses its stream. */
+async function* resendRefusedStream<T>(start: () => AsyncIterable<T>): AsyncGenerator<T> {
+  let yielded = false
+  try {
+    for await (const item of start()) {
+      yielded = true
+      yield item
+    }
+    return
+  } catch (error) {
+    if (yielded || !isRefusedStream(error)) {
+      throw error
+    }
+  }
+  yield* start()
 }
 
 /** The token bearer credentials carry, if they are bearer credentials with one. */
@@ -174,7 +210,7 @@ class CredentialProviderFailure extends Error {
 export class FlightClient implements AsyncDisposable {
   readonly #options: ResolvedFlightClientOptions
   readonly #client: Client<typeof FlightService>
-  readonly #sessionManager: WindowedSessionManager
+  readonly #sessionManager: ClientSessionManager
   /** Aborted by `close()`; every call's signal derives from it. */
   readonly #lifetime = new AbortController()
   #authenticated = false
@@ -209,7 +245,7 @@ export class FlightClient implements AsyncDisposable {
     assertWindowSize("connectionWindowBytes", this.#options.connectionWindowBytes)
     assertWindowSize("streamWindowBytes", this.#options.streamWindowBytes)
 
-    this.#sessionManager = new WindowedSessionManager(
+    this.#sessionManager = new ClientSessionManager(
       this.#options.url,
       {
         pingIntervalMs: this.#options.pingIntervalMs,
@@ -826,7 +862,7 @@ export class FlightClient implements AsyncDisposable {
     const generation = this.#authGeneration
 
     try {
-      return await call()
+      return await resendRefused(call)
     } catch (error) {
       const wrapped = this.#wrapError(error, operation, timeoutMs)
       if (!this.#canReauth(wrapped)) {
@@ -836,7 +872,7 @@ export class FlightClient implements AsyncDisposable {
     }
 
     try {
-      return await call()
+      return await resendRefused(call)
     } catch (error) {
       throw this.#wrapError(error, operation, timeoutMs)
     }
@@ -861,7 +897,7 @@ export class FlightClient implements AsyncDisposable {
 
     let yielded = false
     try {
-      for await (const item of start()) {
+      for await (const item of resendRefusedStream(start)) {
         yielded = true
         yield item
       }
@@ -878,9 +914,7 @@ export class FlightClient implements AsyncDisposable {
     }
 
     try {
-      for await (const item of start()) {
-        yield item
-      }
+      yield* resendRefusedStream(start)
     } catch (error) {
       throw this.#wrapError(error, operation, timeoutMs)
     }
@@ -898,7 +932,11 @@ export class FlightClient implements AsyncDisposable {
   ): FlightError | undefined {
     const message = `${operation} failed: ${error.message}`
     const { code } = error
-    if (code === Code.Unavailable || (code === Code.Aborted && isConnectionLoss(error))) {
+    if (
+      code === Code.Unavailable ||
+      (code === Code.Aborted && isConnectionLoss(error)) ||
+      isRefusedStream(error)
+    ) {
       return new FlightConnectionError(message, this.#options.url, error)
     }
     if (code === Code.DeadlineExceeded) {
