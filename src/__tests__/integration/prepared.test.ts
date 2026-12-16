@@ -6,18 +6,12 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
 import { createFlightSqlClient, type FlightSqlClient, type PreparedStatement } from "../../client"
-import { config, isFlightAvailable } from "./config"
+import { config, serverAvailable } from "./config"
 
-describe("Prepared Statements Integration", () => {
+describe.skipIf(!serverAvailable)("Prepared Statements Integration", () => {
   let client: FlightSqlClient
-  let available: boolean
 
   beforeAll(async () => {
-    available = await isFlightAvailable()
-    if (!available) {
-      return
-    }
-
     client = createFlightSqlClient({
       url: config.url,
       auth: {
@@ -29,17 +23,11 @@ describe("Prepared Statements Integration", () => {
   })
 
   afterAll(() => {
-    if (available) {
-      client.close()
-    }
+    client.close()
   })
 
   describe("prepare", () => {
     it("creates a prepared statement for SELECT query", async () => {
-      if (!available) {
-        return
-      }
-
       const prepared = await client.prepare(`SELECT * FROM ${config.tables.integers}`)
 
       expect(prepared.handle).toBeDefined()
@@ -52,10 +40,6 @@ describe("Prepared Statements Integration", () => {
     })
 
     it("creates a prepared statement for UPDATE query", async () => {
-      if (!available) {
-        return
-      }
-
       const prepared = await client.prepare(
         `UPDATE ${config.tables.integers} SET value = 42 WHERE id = ?`
       )
@@ -68,10 +52,6 @@ describe("Prepared Statements Integration", () => {
     })
 
     it("creates a prepared statement with parameters", async () => {
-      if (!available) {
-        return
-      }
-
       const prepared = await client.prepare(`SELECT * FROM ${config.tables.integers} WHERE id = ?`)
 
       expect(prepared.handle).toBeDefined()
@@ -84,10 +64,6 @@ describe("Prepared Statements Integration", () => {
     })
 
     it("rejects invalid SQL", async () => {
-      if (!available) {
-        return
-      }
-
       await expect(client.prepare("INVALID SQL")).rejects.toThrow()
     })
   })
@@ -96,26 +72,14 @@ describe("Prepared Statements Integration", () => {
     let prepared: PreparedStatement
 
     beforeAll(async () => {
-      if (!available) {
-        return
-      }
-
       prepared = await client.prepare(`SELECT * FROM ${config.tables.integers}`)
     })
 
     afterAll(async () => {
-      if (!available) {
-        return
-      }
-
       await client.closePreparedStatement(prepared)
     })
 
     it("executes a prepared query", async () => {
-      if (!available) {
-        return
-      }
-
       const table = await client.executePrepared(prepared)
 
       expect(table).toBeDefined()
@@ -124,10 +88,6 @@ describe("Prepared Statements Integration", () => {
     })
 
     it("can execute multiple times", async () => {
-      if (!available) {
-        return
-      }
-
       // Execute first time
       const table1 = await client.executePrepared(prepared)
 
@@ -142,10 +102,6 @@ describe("Prepared Statements Integration", () => {
 
   describe("executePreparedUpdate", () => {
     it("executes a prepared update", async () => {
-      if (!available) {
-        return
-      }
-
       const prepared = await client.prepare(
         `INSERT INTO ${config.tables.integers} (id, value) VALUES (998, 1)`
       )
@@ -160,10 +116,6 @@ describe("Prepared Statements Integration", () => {
 
   describe("closePreparedStatement", () => {
     it("closes a prepared statement", async () => {
-      if (!available) {
-        return
-      }
-
       const prepared = await client.prepare(`SELECT * FROM ${config.tables.integers}`)
 
       // Should not throw

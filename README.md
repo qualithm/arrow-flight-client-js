@@ -470,10 +470,29 @@ bun run build
 ### Testing
 
 ```bash
-bun run test              # unit tests
-bun run test:integration  # integration tests (requires Flight server)
-bun run test:coverage     # with coverage report
+bun run test                 # unit tests
+bun run test:integration:ci  # integration tests against a server it starts in Docker
+bun run test:integration     # integration tests against a server you run
+bun run test:coverage        # with coverage report
 ```
+
+`test:integration:ci` starts the Flight SQL server pinned in
+[`docker-compose.test.yaml`](docker-compose.test.yaml) on port 50051, runs the suite and stops the
+server again. Set `FLIGHT_PORT` if 50051 is taken.
+
+`test:integration` uses the server at `FLIGHT_HOST`:`FLIGHT_PORT`, `localhost:50051` by default. It
+skips every test when that server does not answer; set `FLIGHT_REQUIRED=1` to fail instead. The
+suite expects what the pinned server offers with the settings in
+[`docker/sagitta.toml`](docker/sagitta.toml):
+
+- the users `admin` (password `admin123`, full access) and `reader` (password `reader123`,
+  read-only)
+- the tables `test.integers`, `test.strings`, `test.all_types`, `test.nested`, `test.large` and
+  `test.empty`, also served as the flights `test/integers` and so on
+- the `healthcheck`, `echo` and `error` actions
+
+The transaction tests are skipped on a server that does not support transactions, as the pinned one
+does not.
 
 ### Linting & Formatting
 

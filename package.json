@@ -70,6 +70,7 @@
     "test:coverage:unit": "vitest run --coverage src/__tests__/unit",
     "test:coverage": "vitest run --coverage",
     "test:integration": "vitest run src/__tests__/integration",
+    "test:integration:ci": "./scripts/test-integration.sh",
     "test:unit": "vitest run src/__tests__/unit",
     "test:watch": "vitest",
     "test": "vitest run src/__tests__/unit",
