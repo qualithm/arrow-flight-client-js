@@ -245,6 +245,20 @@ of hanging it.
 | `pingTimeoutMs`           | `15000`           | Wait for a ping answer before closing             |
 | `idleConnectionTimeoutMs` | `900000` (15 min) | Time an unused connection stays open              |
 
+### Closing the Client
+
+`close()` is teardown for the whole client. It cancels every call in flight, so pending calls and
+streams being read reject with a `FlightCancelledError`, and closes the HTTP/2 connection. Every
+later call rejects the same way. To cancel one call on a client others share, pass that call a
+`signal` instead.
+
+Both clients also close at the end of an `await using` scope:
+
+```ts
+await using client = createFlightSqlClient({ url: "https://flight-server:50051" })
+const table = await client.query("SELECT * FROM users")
+```
+
 ### Arrow IPC Utilities
 
 ```ts
@@ -344,7 +358,7 @@ try {
 | ----------------------- | ---------------------------------------------------------------------------------------------------- |
 | `FlightConnectionError` | The server is unreachable: refused, reset or unresolvable connection, or a gRPC `UNAVAILABLE` status |
 | `FlightTimeoutError`    | The call's deadline passed (`DEADLINE_EXCEEDED`)                                                     |
-| `FlightCancelledError`  | The call was cancelled (`CANCELLED`)                                                                 |
+| `FlightCancelledError`  | The call was cancelled (`CANCELLED`), or the client is closed                                        |
 | `FlightServerError`     | A server status no other class covers; `code` holds its lowercase name, such as `not_found`          |
 
 Each error keeps the underlying `ConnectError` as `cause`.

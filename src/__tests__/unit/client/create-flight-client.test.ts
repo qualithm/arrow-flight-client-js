@@ -1,30 +1,7 @@
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it } from "vitest"
 
-// Mock the ConnectRPC modules to avoid network calls
-vi.mock("@connectrpc/connect", () => ({
-  createClient: vi.fn(() => ({}))
-}))
-
-vi.mock("@connectrpc/connect-node", () => ({
-  createGrpcTransport: vi.fn(() => ({})),
-  Http2SessionManager: vi.fn()
-}))
-
-// Mock @bufbuild/protobuf for message creation
-vi.mock("@bufbuild/protobuf", () => ({
-  create: vi.fn((_schema, init) => init),
-  toBinary: vi.fn(() => new Uint8Array([1, 2, 3]))
-}))
-
-// Mock the generated proto module to avoid @bufbuild/protobuf import issues
-vi.mock("../../../gen/arrow/flight/Flight_pb.js", () => ({
-  FlightService: {},
-  BasicAuthSchema: {}
-}))
-
-// Import after mocks are set up
-const { createFlightClient } = await import("../../../client/create-flight-client.js")
-const { FlightClient } = await import("../../../client/flight-client.js")
+import { createFlightClient } from "../../../client/create-flight-client.js"
+import { FlightClient } from "../../../client/flight-client.js"
 
 describe("createFlightClient", () => {
   it("creates a FlightClient instance", () => {

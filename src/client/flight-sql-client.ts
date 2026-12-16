@@ -192,7 +192,7 @@ export type Transaction = {
  * client.close()
  * ```
  */
-export class FlightSqlClient {
+export class FlightSqlClient implements AsyncDisposable {
   readonly #flight: FlightClient
 
   /**
@@ -236,10 +236,17 @@ export class FlightSqlClient {
   }
 
   /**
-   * Close the client and release resources.
+   * Close the client for good, and the Flight client it wraps: cancel every
+   * call in flight and close the connection. Pending queries reject with a
+   * `FlightCancelledError`. To cancel one query, pass a `signal` in its options.
    */
   close(): void {
     this.#flight.close()
+  }
+
+  /** Closes the client when an `await using` scope ends. */
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.#flight[Symbol.asyncDispose]()
   }
 
   /**
