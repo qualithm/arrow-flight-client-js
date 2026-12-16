@@ -27,6 +27,7 @@ import {
 import type { FlightData } from "../gen/arrow/flight/Flight_pb.js"
 import { FlightDecodeError, FlightError } from "./errors.js"
 import { checkIpcHeader, type IpcStreamState, isEndOfStream } from "./ipc-bounds.js"
+import { checkBatchValues } from "./ipc-values.js"
 
 /**
  * Result of decoding a single FlightData message.
@@ -55,6 +56,20 @@ export type DecodedFlightData =
     }
 
 /**
+ * Options for decoding FlightData messages.
+ */
+export type DecodeFlightDataOptions = {
+  /**
+   * Check the offsets of every string, binary, list and map column, so corrupt
+   * ones fail with a `FlightDecodeError` instead of decoding into wrong values.
+   * It reads each offset once per batch. Turn it off only for a server you
+   * trust, when that cost matters.
+   * @default true
+   */
+  validateValues?: boolean
+}
+
+/**
  * Decode a stream of FlightData messages into Arrow RecordBatches.
  *
  * The first message typically contains the schema. Subsequent messages
@@ -64,6 +79,7 @@ export type DecodedFlightData =
  * the batches before the failure have already been yielded.
  *
  * @param stream - Async iterable of FlightData messages
+ * @param options - Whether to validate the decoded values
  * @yields RecordBatch objects
  * @throws {FlightDecodeError} When the stream's bytes are not valid Arrow IPC
  *
@@ -76,7 +92,8 @@ export type DecodedFlightData =
  * ```
  */
 export async function* decodeFlightDataStream<T extends TypeMap = TypeMap>(
-  stream: AsyncIterable<FlightData>
+  stream: AsyncIterable<FlightData>,
+  options?: DecodeFlightDataOptions
 ): AsyncGenerator<RecordBatch<T>> {
   const frames = frameIpcStream(stream)
   // Only the decoder's own failures are FlightDecodeErrors; the stream's pass through
@@ -92,12 +109,19 @@ export async function* decodeFlightDataStream<T extends TypeMap = TypeMap>(
 
   try {
     const reader = await RecordBatchReader.from<T>(tracked())
+    const checked = new WeakSet<Data>()
     for await (const batch of reader) {
+      if (options?.validateValues !== false) {
+        checkBatchValues(batch, checked)
+      }
       yield batch
     }
   } catch (error) {
     if (source !== undefined) {
       throw source.error
+    }
+    if (FlightDecodeError.isError(error)) {
+      throw error
     }
     throw new FlightDecodeError("flight data is not valid arrow ipc", error)
   } finally {
@@ -112,7 +136,9 @@ export async function* decodeFlightDataStream<T extends TypeMap = TypeMap>(
  * Collects all record batches from the stream and combines them into a single table.
  *
  * @param stream - Async iterable of FlightData messages
+ * @param options - Whether to validate the decoded values
  * @returns Arrow Table containing all data from the stream
+ * @throws {FlightDecodeError} When the stream's bytes are not valid Arrow IPC
  *
  * @example
  * ```ts
@@ -122,11 +148,12 @@ export async function* decodeFlightDataStream<T extends TypeMap = TypeMap>(
  * ```
  */
 export async function decodeFlightDataToTable<T extends TypeMap = TypeMap>(
-  stream: AsyncIterable<FlightData>
+  stream: AsyncIterable<FlightData>,
+  options?: DecodeFlightDataOptions
 ): Promise<Table<T>> {
   const batches: RecordBatch<T>[] = []
 
-  for await (const batch of decodeFlightDataStream<T>(stream)) {
+  for await (const batch of decodeFlightDataStream<T>(stream, options)) {
     batches.push(batch)
   }
 

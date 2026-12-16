@@ -297,6 +297,12 @@ for await (const batch of decodeFlightDataStream(encodeTableToFlightData(table))
 }
 ```
 
+Decoding checks the offsets of every string, binary, list and map column, and rejects with a
+`FlightDecodeError` naming the field when they are corrupt. apache-arrow would read them as wrong
+values without an error. The check reads each offset once per batch; for a server you trust, skip it
+with `decodeFlightDataStream(stream, { validateValues: false })`. Flight SQL queries always check,
+so to skip it there, decode `queryStream` yourself.
+
 Each encoded FlightData message holds at most `maxFlightDataBytes` (default 2 MiB) of header and
 body. A larger record batch is sent as row ranges, with dictionary columns re-encoded per range. Set
 it below the server's gRPC message limit with
