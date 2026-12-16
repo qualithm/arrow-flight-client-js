@@ -37,10 +37,11 @@ import {
   checkBatchSchemas,
   decodeFlightDataStream,
   decodeFlightDataToTable,
+  decodeIpcSchema,
   type EncodeFlightDataOptions,
   encodeRecordBatchesToFlightData
 } from "./ipc.js"
-import type { FlightClientOptions, FlightDescriptorInput } from "./types.js"
+import type { CallOptions, FlightClientOptions } from "./types.js"
 
 /**
  * Flight SQL action type identifiers.
@@ -134,6 +135,18 @@ async function peekBatches(
     }
   }
   return { schema: first.value.schema, all: all() }
+}
+
+/**
+ * The schema a FlightInfo carries, if it carries one this client can decode.
+ * One it can't is no reason to refuse rows that do decode, so it counts as none.
+ */
+function infoSchema({ schema }: FlightInfo): Schema | undefined {
+  try {
+    return schema.length === 0 ? undefined : decodeIpcSchema(schema)
+  } catch {
+    return undefined
+  }
 }
 
 /**
@@ -305,7 +318,8 @@ export class FlightSqlClient implements AsyncDisposable {
    * Execute a SQL query and return results as an Arrow Table.
    *
    * This is a convenience method that combines getFlightInfo and doGet
-   * to fetch all query results into memory.
+   * to fetch all query results into memory. A query with no rows returns an
+   * empty Table with the result's columns.
    *
    * @param query - SQL query string
    * @param options - Query execution options
@@ -321,8 +335,9 @@ export class FlightSqlClient implements AsyncDisposable {
     query: string,
     options?: ExecuteQueryOptions
   ): Promise<Table<T>> {
-    const stream = this.queryStream(query, options)
-    return decodeFlightDataToTable(stream)
+    const call = { signal: options?.signal }
+    const flightInfo = await this.getQueryInfo(query, options)
+    return this.#readTable<T>(flightInfo, call)
   }
 
   /**
@@ -363,31 +378,8 @@ export class FlightSqlClient implements AsyncDisposable {
    * @yields FlightData messages
    */
   async *queryStream(query: string, options?: ExecuteQueryOptions): AsyncGenerator<FlightData> {
-    // Create CommandStatementQuery
-    const command = create(CommandStatementQuerySchema, {
-      query,
-      transactionId: options?.transactionId
-    })
-
-    // Serialize command to bytes (wrapped in protobuf Any)
-    const cmdBytes = packMessage(CommandStatementQuerySchema, command)
-
-    // Get flight info for the query
-    const descriptor: FlightDescriptorInput = { type: "cmd", cmd: cmdBytes }
-    const call = { signal: options?.signal }
-    const flightInfo = await this.#flight.getFlightInfo(descriptor, call)
-
-    // Fetch data from each endpoint
-    for (const endpoint of flightInfo.endpoint) {
-      if (!endpoint.ticket) {
-        continue
-      }
-
-      // Yield FlightData from this endpoint
-      for await (const data of this.#flight.doGet(endpoint.ticket, call)) {
-        yield data
-      }
-    }
+    const flightInfo = await this.getQueryInfo(query, options)
+    yield* this.#readEndpoints(flightInfo, { signal: options?.signal })
   }
 
   /**
@@ -489,8 +481,7 @@ export class FlightSqlClient implements AsyncDisposable {
   async executePrepared<T extends TypeMap = TypeMap>(
     statement: PreparedStatement
   ): Promise<Table<T>> {
-    const stream = this.executePreparedStream(statement)
-    return decodeFlightDataToTable(stream)
+    return this.#readTable<T>(await this.#getPreparedInfo(statement))
   }
 
   /**
@@ -500,21 +491,7 @@ export class FlightSqlClient implements AsyncDisposable {
    * @yields FlightData messages
    */
   async *executePreparedStream(statement: PreparedStatement): AsyncGenerator<FlightData> {
-    const command = create(CommandPreparedStatementQuerySchema, {
-      preparedStatementHandle: statement.handle
-    })
-
-    const cmdBytes = packMessage(CommandPreparedStatementQuerySchema, command)
-    const flightInfo = await this.#flight.getFlightInfo({ type: "cmd", cmd: cmdBytes })
-
-    for (const endpoint of flightInfo.endpoint) {
-      if (!endpoint.ticket) {
-        continue
-      }
-      for await (const data of this.#flight.doGet(endpoint.ticket)) {
-        yield data
-      }
-    }
+    yield* this.#readEndpoints(await this.#getPreparedInfo(statement))
   }
 
   /**
@@ -764,28 +741,38 @@ export class FlightSqlClient implements AsyncDisposable {
   async #executeMetadataQuery<T extends TypeMap = TypeMap>(
     cmdBytes: Uint8Array
   ): Promise<Table<T>> {
-    const descriptor: FlightDescriptorInput = { type: "cmd", cmd: cmdBytes }
-    const flightInfo = await this.#flight.getFlightInfo(descriptor)
+    return this.#readTable<T>(await this.#flight.getFlightInfo({ type: "cmd", cmd: cmdBytes }))
+  }
 
-    // Collect all data from all endpoints
-    const allData: FlightData[] = []
+  /** Gets the FlightInfo of a prepared query. */
+  async #getPreparedInfo(statement: PreparedStatement): Promise<FlightInfo> {
+    const command = create(CommandPreparedStatementQuerySchema, {
+      preparedStatementHandle: statement.handle
+    })
+    const cmdBytes = packMessage(CommandPreparedStatementQuerySchema, command)
+    return this.#flight.getFlightInfo({ type: "cmd", cmd: cmdBytes })
+  }
+
+  /** Reads every endpoint of a FlightInfo, one after another. */
+  async *#readEndpoints(flightInfo: FlightInfo, call?: CallOptions): AsyncGenerator<FlightData> {
     for (const endpoint of flightInfo.endpoint) {
-      if (!endpoint.ticket) {
-        continue
-      }
-      for await (const data of this.#flight.doGet(endpoint.ticket)) {
-        allData.push(data)
+      if (endpoint.ticket) {
+        yield* this.#flight.doGet(endpoint.ticket, call)
       }
     }
+  }
 
-    // Convert to async iterable for decoding
-    async function* toAsyncIterable(items: FlightData[]): AsyncIterable<FlightData> {
-      for (const item of items) {
-        yield await Promise.resolve(item)
-      }
-    }
-
-    return decodeFlightDataToTable<T>(toAsyncIterable(allData))
+  /**
+   * Reads a FlightInfo's whole result. Its schema stands in for a result with
+   * no endpoints or no messages, which the protocol allows for an empty one.
+   */
+  async #readTable<T extends TypeMap>(
+    flightInfo: FlightInfo,
+    call?: CallOptions
+  ): Promise<Table<T>> {
+    return decodeFlightDataToTable<T>(this.#readEndpoints(flightInfo, call), {
+      schema: infoSchema(flightInfo)
+    })
   }
 
   /** Commits or rolls back a transaction using EndTransaction action. */
