@@ -293,6 +293,11 @@ so connect only to servers you trust to name others. It supports `grpc`, `grpc+t
 locations, and refuses an unencrypted one when its own connection is encrypted. An endpoint with
 only other locations, such as a presigned `https` URL, rejects with a `FlightError`.
 
+Endpoints are read one after another in the order the server lists them, whether or not it sets
+`FlightInfo.ordered`. One that has reached its `expirationTime`, or will within a few seconds, is
+renewed first if the server offers `RenewFlightEndpoint`. Without it, an expired endpoint rejects
+with a `FlightError` that says when it expired.
+
 ### Arrow IPC Utilities
 
 ```ts
