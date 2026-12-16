@@ -65,7 +65,7 @@ const client = createFlightSqlClient({
 const table = await client.query("SELECT * FROM users LIMIT 10")
 console.log(`Got ${table.numRows} rows`)
 
-// Stream large results
+// Stream large results, one batch in memory at a time
 for await (const batch of client.queryBatches("SELECT * FROM large_table")) {
   console.log(`Batch: ${batch.numRows} rows`)
 }

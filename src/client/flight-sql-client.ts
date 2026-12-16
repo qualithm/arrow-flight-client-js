@@ -286,7 +286,8 @@ export class FlightSqlClient implements AsyncDisposable {
   /**
    * Execute a SQL query and return results as a stream of RecordBatches.
    *
-   * Use this for large result sets to avoid loading all data into memory.
+   * Use this for large result sets to avoid loading all data into memory: each
+   * batch is yielded as it arrives, and the next is read only when asked for.
    *
    * @param query - SQL query string
    * @param options - Query execution options
