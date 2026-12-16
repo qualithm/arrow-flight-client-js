@@ -124,6 +124,16 @@ function bearerToken(auth: AuthOptions | undefined): string | undefined {
   return auth?.type === "bearer" && auth.token !== "" ? auth.token : undefined
 }
 
+/** The authorization header value for a bearer token. */
+function bearerHeader(token: string | undefined): string | undefined {
+  return token === undefined ? undefined : `Bearer ${token}`
+}
+
+/** The bearer token a server sent in its response headers, if it sent one. */
+function responseToken(headers: Headers): string | undefined {
+  return /^Bearer +(\S+)$/i.exec(headers.get("authorization") ?? "")?.[1]
+}
+
 /** A rejection from `authProvider`, kept apart so each caller can name its own operation. */
 class CredentialProviderFailure extends Error {
   constructor(cause: unknown) {
@@ -262,9 +272,11 @@ export class FlightClient implements AsyncDisposable {
    * again when the server rejects its session as unauthenticated. Call it
    * directly only to send a custom handshake payload.
    *
-   * @param payload - Raw handshake payload (defaults to BasicAuth if auth.type is "basic")
+   * @param payload - Raw handshake payload. By default, basic credentials are
+   * sent both as a BasicAuth payload and in an `authorization: Basic` header
    * @param options - Per-call signal and deadline; the deadline defaults to `timeoutMs`
-   * @returns The authentication token from the server
+   * @returns The session token: the bearer token in the response's
+   * `authorization` header if there is one, else the response payload
    * @throws {FlightTimeoutError} If the deadline passes first
    */
   async handshake(payload?: Uint8Array, options?: CallOptions): Promise<string> {
@@ -295,12 +307,12 @@ export class FlightClient implements AsyncDisposable {
     const call = this.#callOptions(options, this.#options.timeoutMs)
 
     let handshakePayload = payload
+    let authorization = bearerHeader(bearerToken(auth))
     if (!handshakePayload && auth?.type === "basic") {
-      const basicAuth = create(BasicAuthSchema, {
-        username: auth.credentials.username,
-        password: auth.credentials.password
-      })
-      handshakePayload = toBinary(BasicAuthSchema, basicAuth)
+      // Servers read the credentials from either place, so send both
+      const { username, password } = auth.credentials
+      handshakePayload = toBinary(BasicAuthSchema, create(BasicAuthSchema, { username, password }))
+      authorization = `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`
     }
 
     if (!handshakePayload) {
@@ -323,9 +335,13 @@ export class FlightClient implements AsyncDisposable {
       }
 
       // The session token is what this handshake replaces, so never present it
+      let headerToken: string | undefined
       const stream = this.#client.handshake(requests(), {
         ...call,
-        headers: this.#headersWithToken(bearerToken(auth))
+        headers: this.#headersWithAuthorization(authorization),
+        onHeader: (headers) => {
+          headerToken = responseToken(headers)
+        }
       })
 
       let response: HandshakeResponse | undefined
@@ -334,11 +350,13 @@ export class FlightClient implements AsyncDisposable {
         break // Only need first response
       }
 
+      // A server that puts the token in the header may send a placeholder payload, or no message
+      if (headerToken !== undefined) {
+        return headerToken
+      }
       if (!response) {
         throw new FlightAuthError("handshake failed: no response from server")
       }
-
-      // Extract token from response payload (typically Bearer token)
       return new TextDecoder().decode(response.payload)
     } catch (error) {
       if (FlightError.isError(error)) {
@@ -398,7 +416,7 @@ export class FlightClient implements AsyncDisposable {
       async () =>
         this.#client.getFlightInfo(this.#toFlightDescriptor(descriptor), {
           ...call,
-          headers: this.#getRequestHeaders()
+          ...this.#requestAuth()
         }),
       call.timeoutMs
     )
@@ -423,7 +441,7 @@ export class FlightClient implements AsyncDisposable {
       async () =>
         this.#client.pollFlightInfo(this.#toFlightDescriptor(descriptor), {
           ...call,
-          headers: this.#getRequestHeaders()
+          ...this.#requestAuth()
         }),
       call.timeoutMs
     )
@@ -445,7 +463,7 @@ export class FlightClient implements AsyncDisposable {
       async () =>
         this.#client.getSchema(this.#toFlightDescriptor(descriptor), {
           ...call,
-          headers: this.#getRequestHeaders()
+          ...this.#requestAuth()
         }),
       call.timeoutMs
     )
@@ -466,7 +484,7 @@ export class FlightClient implements AsyncDisposable {
       () =>
         this.#client.listFlights(
           { expression: criteria?.expression ?? new Uint8Array() },
-          { ...call, headers: this.#getRequestHeaders() }
+          { ...call, ...this.#requestAuth() }
         ),
       call.timeoutMs
     )
@@ -483,7 +501,7 @@ export class FlightClient implements AsyncDisposable {
     const call = this.#callOptions(options)
     yield* this.#streamWithReauth(
       "listActions",
-      () => this.#client.listActions({}, { ...call, headers: this.#getRequestHeaders() }),
+      () => this.#client.listActions({}, { ...call, ...this.#requestAuth() }),
       call.timeoutMs
     )
   }
@@ -503,7 +521,7 @@ export class FlightClient implements AsyncDisposable {
       () =>
         this.#client.doAction(
           { type: action.type, body: action.body ?? new Uint8Array() },
-          { ...call, headers: this.#getRequestHeaders() }
+          { ...call, ...this.#requestAuth() }
         ),
       call.timeoutMs
     )
@@ -536,7 +554,7 @@ export class FlightClient implements AsyncDisposable {
     const call = this.#callOptions(options)
     yield* this.#streamWithReauth(
       "doGet",
-      () => this.#client.doGet(ticket, { ...call, headers: this.#getRequestHeaders() }),
+      () => this.#client.doGet(ticket, { ...call, ...this.#requestAuth() }),
       call.timeoutMs
     )
   }
@@ -589,7 +607,7 @@ export class FlightClient implements AsyncDisposable {
     try {
       const stream = this.#client.doPut(data, {
         ...call,
-        headers: this.#getRequestHeaders()
+        ...this.#requestAuth()
       })
       for await (const result of stream) {
         yield result
@@ -675,23 +693,37 @@ export class FlightClient implements AsyncDisposable {
     return nodeOptions
   }
 
-  /** Returns headers for requests, with the authorization value resolved for this call. */
-  #getRequestHeaders(): Record<string, string> {
+  /**
+   * The headers for one call, with the authorization value resolved for it, and
+   * the callback that adopts a token the server rotates to in its response.
+   */
+  #requestAuth(): { headers: Record<string, string>; onHeader: (headers: Headers) => void } {
     // The handshake session token, else the credentials in force
     const session = this.#authToken === "" ? undefined : this.#authToken
-    return this.#headersWithToken(session ?? bearerToken(this.#effectiveAuth()))
+    const token = session ?? bearerToken(this.#effectiveAuth())
+    const generation = this.#authGeneration
+    return {
+      headers: this.#headersWithAuthorization(bearerHeader(token)),
+      onHeader: (headers) => {
+        const rotated = responseToken(headers)
+        // Only in exchange for a token, and never over credentials refreshed since the call
+        if (rotated !== undefined && token !== undefined && generation === this.#authGeneration) {
+          this.#authToken = rotated
+        }
+      }
+    }
   }
 
-  /** The configured headers, with a bearer token in place of any authorization header. */
-  #headersWithToken(token: string | undefined): Record<string, string> {
+  /** The configured headers, with `authorization` in place of any they hold. */
+  #headersWithAuthorization(authorization: string | undefined): Record<string, string> {
     const headers: Record<string, string> = { ...this.#options.headers }
-    if (token === undefined) {
+    if (authorization === undefined) {
       return headers
     }
 
     // Header names are case-insensitive; a second key of another case would be joined into one value
     const rest = Object.entries(headers).filter(([name]) => name.toLowerCase() !== "authorization")
-    return { ...Object.fromEntries(rest), Authorization: `Bearer ${token}` }
+    return { ...Object.fromEntries(rest), Authorization: authorization }
   }
 
   /** The credentials in force: provider-resolved if available, else static config. */
