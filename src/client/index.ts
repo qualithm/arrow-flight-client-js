@@ -11,6 +11,9 @@ export type {
 } from "./flight-sql-client.js"
 export { FlightSqlClient } from "./flight-sql-client.js"
 
+// Descriptors
+export { withDescriptor } from "./descriptor.js"
+
 // Errors
 export {
   FlightAuthError,

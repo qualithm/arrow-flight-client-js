@@ -341,6 +341,22 @@ const rows = toJsonRows(table)
 Pass `{ int64: "bigint" }` to get every 64-bit integer as a `bigint`, and `{ timestamp: "epoch" }`
 to get a timestamp as the integer count of its own unit since 1970-01-01.
 
+### Uploading Data
+
+`withDescriptor` attaches what an upload is for, a dataset path or a command, to its first message:
+
+```ts
+import { encodeTableToFlightData, withDescriptor } from "@qualithm/arrow-flight-client"
+
+const upload = withDescriptor(encodeTableToFlightData(table), {
+  type: "path",
+  path: ["my", "table"]
+})
+for await (const result of client.doPut(upload)) {
+  console.log("server acknowledged:", result.appMetadata)
+}
+```
+
 ### Error Handling
 
 ```ts
