@@ -8,8 +8,10 @@ import { FlightDecodeError, FlightError } from "../../../client/errors.js"
 import type { FlightClient } from "../../../client/flight-client.js"
 import { FlightSqlClient } from "../../../client/flight-sql-client.js"
 import { encodeRecordBatchesToFlightData, encodeTableToFlightData } from "../../../client/ipc.js"
+import type { CallOptions } from "../../../client/types.js"
 import {
   type FlightData,
+  type FlightEndpoint,
   type FlightInfo,
   FlightInfoSchema
 } from "../../../gen/arrow/flight/Flight_pb.js"
@@ -87,7 +89,7 @@ function createMockTransactionResponse(): { body: Uint8Array } {
 
 // Create mock FlightClient factory
 function createMockFlightClient(overrides: Partial<FlightClient> = {}): FlightClient {
-  return {
+  const client = {
     url: "https://flight.example.com:8815",
     closed: false,
     authenticated: false,
@@ -102,8 +104,14 @@ function createMockFlightClient(overrides: Partial<FlightClient> = {}): FlightCl
     authenticate: vi.fn(),
     handshake: vi.fn(),
     close: vi.fn(),
+    async *fetchEndpoint({ ticket }: FlightEndpoint, options?: CallOptions) {
+      if (ticket !== undefined) {
+        yield* client.doGet(ticket, options)
+      }
+    },
     ...overrides
   } as unknown as FlightClient
+  return client
 }
 
 describe("FlightSqlClient", () => {

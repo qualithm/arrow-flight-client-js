@@ -273,6 +273,25 @@ await using client = createFlightSqlClient({ url: "https://flight-server:50051" 
 const table = await client.query("SELECT * FROM users")
 ```
 
+### Results on Other Servers
+
+A distributed server can answer `getFlightInfo` with endpoints on other servers. Flight SQL queries
+fetch each one from the server that holds it. With `FlightClient`, use `fetchEndpoint`:
+
+```ts
+const info = await client.getFlightInfo({ type: "path", path: ["my", "dataset"] })
+for (const endpoint of info.endpoint) {
+  for await (const batch of decodeFlightDataStream(client.fetchEndpoint(endpoint))) {
+    console.log(`Batch: ${batch.numRows} rows`)
+  }
+}
+```
+
+The client sends its authentication, headers and TLS options to every server the `FlightInfo` names,
+so connect only to servers you trust to name others. It supports `grpc`, `grpc+tcp` and `grpc+tls`
+locations, and refuses an unencrypted one when its own connection is encrypted. An endpoint with
+only other locations, such as a presigned `https` URL, rejects with a `FlightError`.
+
 ### Arrow IPC Utilities
 
 ```ts
