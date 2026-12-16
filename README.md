@@ -115,10 +115,13 @@ const client = createFlightClient({
     credentials: { username: "user", password: "pass" }
   }
 })
-
-// Authenticate (performs Flight Handshake RPC)
-await client.authenticate()
 ```
+
+The client performs the Flight Handshake RPC before its first call and sends the session token it
+returns. When the server rejects that session as `UNAUTHENTICATED`, because it expired or the server
+restarted, the client handshakes again and retries the call once, as described under
+[Rotating Credentials](#rotating-credentials). Call `client.authenticate()` only to check the
+credentials early.
 
 #### Rotating Credentials
 
