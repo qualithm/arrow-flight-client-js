@@ -3,9 +3,10 @@
  *
  * Requires a running Arrow Flight SQL server.
  */
+import type { Table } from "apache-arrow"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
-import { createFlightSqlClient, type FlightSqlClient } from "../../client"
+import { createFlightSqlClient, decodeIpcSchema, type FlightSqlClient } from "../../client"
 import { config, serverAvailable } from "./config"
 
 describe.skipIf(!serverAvailable)("Metadata Integration", () => {
@@ -33,104 +34,99 @@ describe.skipIf(!serverAvailable)("Metadata Integration", () => {
     client.close()
   })
 
-  describe("getCatalogs", () => {
-    it("returns a table with catalog_name column", async () => {
-      const catalogs = await client.getCatalogs()
+  const columnsOf = (table: Table): string[] => table.schema.fields.map((f) => f.name)
+  const valuesIn = (table: Table, column: string): unknown[] => [...(table.getChild(column) ?? [])]
 
-      expect(catalogs).toBeDefined()
-      // Should have catalog_name column
-      const fieldNames = catalogs.schema.fields.map((f) => f.name)
-      expect(fieldNames).toContain("catalog_name")
-    })
-
-    it("returns at least one catalog", async () => {
-      const catalogs = await client.getCatalogs()
-
-      expect(catalogs.numRows).toBeGreaterThanOrEqual(1)
-    })
+  it("getCatalogs returns the server's catalog", async () => {
+    const catalogs = await client.getCatalogs()
+    expect(columnsOf(catalogs)).toEqual(["catalog_name"])
+    expect(valuesIn(catalogs, "catalog_name")).toEqual([config.catalog])
   })
 
   describe("getDbSchemas", () => {
-    it("returns a table with schema columns", async () => {
+    it("returns the schema of the fixtures", async () => {
       const schemas = await client.getDbSchemas()
-
-      expect(schemas).toBeDefined()
-      const fieldNames = schemas.schema.fields.map((f) => f.name)
-      expect(fieldNames).toContain("db_schema_name")
+      expect(columnsOf(schemas)).toEqual(["catalog_name", "db_schema_name"])
+      expect(valuesIn(schemas, "db_schema_name")).toContain("test")
     })
 
     it("filters by catalog", async () => {
       const schemas = await client.getDbSchemas({ catalog: config.catalog })
+      expect(valuesIn(schemas, "db_schema_name")).toContain("test")
+      expect(new Set(valuesIn(schemas, "catalog_name"))).toEqual(new Set([config.catalog]))
 
-      expect(schemas).toBeDefined()
+      expect((await client.getDbSchemas({ catalog: "no_such_catalog" })).numRows).toBe(0)
+    })
+
+    it("filters by schema name pattern", async () => {
+      const schemas = await client.getDbSchemas({ dbSchemaFilterPattern: "te%" })
+      expect(valuesIn(schemas, "db_schema_name")).toEqual(["test"])
     })
   })
 
   describe("getTables", () => {
-    it("returns a table with table columns", async () => {
-      const tables = await client.getTables()
+    const fixtures = Object.values(config.tables).map((name) => name.replace("test.", ""))
 
-      expect(tables).toBeDefined()
-      const fieldNames = tables.schema.fields.map((f) => f.name)
-      expect(fieldNames).toContain("table_name")
-      expect(fieldNames).toContain("table_type")
-    })
-
-    it("returns test tables", async () => {
-      const tables = await client.getTables()
-
-      expect(tables.numRows).toBeGreaterThan(0)
+    it("returns the fixtures", async () => {
+      const tables = await client.getTables({ dbSchemaFilterPattern: "test" })
+      expect(columnsOf(tables)).toEqual([
+        "catalog_name",
+        "db_schema_name",
+        "table_name",
+        "table_type"
+      ])
+      expect(valuesIn(tables, "table_name")).toEqual(expect.arrayContaining(fixtures))
+      expect(new Set(valuesIn(tables, "db_schema_name"))).toEqual(new Set(["test"]))
     })
 
     it("filters by table type", async () => {
       const tables = await client.getTables({ tableTypes: ["TABLE"] })
+      expect(valuesIn(tables, "table_name")).toEqual(expect.arrayContaining(fixtures))
+      expect(new Set(valuesIn(tables, "table_type"))).toEqual(new Set(["TABLE"]))
 
-      expect(tables).toBeDefined()
+      expect((await client.getTables({ tableTypes: ["VIEW"] })).numRows).toBe(0)
     })
 
     it("filters by table name pattern", async () => {
       const exact = await client.getTables({ tableNameFilterPattern: "integers" })
-      const exactNames = exact.getChild("table_name")?.toArray() as string[]
-      expect(exactNames.length).toBeGreaterThanOrEqual(1)
-      expect(exactNames.every((name) => name === "integers")).toBe(true)
+      expect(valuesIn(exact, "table_name")).toEqual(["integers"])
 
       const prefixed = await client.getTables({ tableNameFilterPattern: "int%" })
-      const prefixedNames = prefixed.getChild("table_name")?.toArray() as string[]
-      expect(prefixedNames).toContain("integers")
-      expect(prefixedNames.every((name) => name.startsWith("int"))).toBe(true)
+      expect(valuesIn(prefixed, "table_name")).toEqual(["integers"])
 
       const none = await client.getTables({ tableNameFilterPattern: "no_such_table%" })
       expect(none.numRows).toBe(0)
     })
-  })
 
-  describe("getTableTypes", () => {
-    it("returns a table with table_type column", async () => {
-      const tableTypes = await client.getTableTypes()
-
-      expect(tableTypes).toBeDefined()
-      const fieldNames = tableTypes.schema.fields.map((f) => f.name)
-      expect(fieldNames).toContain("table_type")
-    })
-
-    it("returns at least TABLE type", async () => {
-      const tableTypes = await client.getTableTypes()
-
-      expect(tableTypes.numRows).toBeGreaterThanOrEqual(1)
-    })
-  })
-
-  describe("getPrimaryKeys", () => {
-    it("returns primary key information for a table", async () => {
-      const keys = await client.getPrimaryKeys("integers", {
-        catalog: config.catalog,
-        dbSchema: "test"
+    it("includes each table's schema when asked", async () => {
+      const tables = await client.getTables({
+        tableNameFilterPattern: "integers",
+        includeSchema: true
       })
-
-      expect(keys).toBeDefined()
-      // Should have column_name field
-      const fieldNames = keys.schema.fields.map((f) => f.name)
-      expect(fieldNames).toContain("column_name")
+      const [schema] = valuesIn(tables, "table_schema") as Uint8Array[]
+      expect(decodeIpcSchema(schema).fields.map((f) => f.name)).toEqual(["id", "value"])
     })
+  })
+
+  it("getTableTypes returns the one type the server has", async () => {
+    const tableTypes = await client.getTableTypes()
+    expect(columnsOf(tableTypes)).toEqual(["table_type"])
+    expect(valuesIn(tableTypes, "table_type")).toEqual(["TABLE"])
+  })
+
+  it("getPrimaryKeys returns no keys for a table that has none", async () => {
+    const keys = await client.getPrimaryKeys("integers", {
+      catalog: config.catalog,
+      dbSchema: "test"
+    })
+    expect(columnsOf(keys)).toEqual([
+      "catalog_name",
+      "db_schema_name",
+      "table_name",
+      "column_name",
+      "key_name",
+      "key_sequence"
+    ])
+    expect(keys.numRows).toBe(0)
   })
 })

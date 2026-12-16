@@ -6,7 +6,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
 import { createFlightClient, type FlightClient } from "../../client"
-import type { ActionType, Result } from "../../gen/arrow/flight/Flight_pb"
+import type { Result } from "../../gen/arrow/flight/Flight_pb"
 import { config, serverAvailable } from "./config"
 
 describe.skipIf(!serverAvailable)("Actions Integration", () => {
@@ -28,24 +28,13 @@ describe.skipIf(!serverAvailable)("Actions Integration", () => {
   })
 
   describe("listActions", () => {
-    it("lists available actions", async () => {
-      const actions: ActionType[] = []
-
-      for await (const action of client.listActions()) {
-        actions.push(action)
+    it("lists the server's actions with their descriptions", async () => {
+      const descriptions = new Map<string, string>()
+      for await (const { type, description } of client.listActions()) {
+        descriptions.set(type, description)
       }
-
-      // Server should have at least some actions
-      expect(actions.length).toBeGreaterThan(0)
-    })
-
-    it("returns action descriptions", async () => {
-      for await (const action of client.listActions()) {
-        expect(action.type).toBeDefined()
-        expect(action.type.length).toBeGreaterThan(0)
-        // Description may be empty but should be defined
-        expect(action.description).toBeDefined()
-      }
+      expect([...descriptions.keys()]).toEqual(expect.arrayContaining(["healthcheck", "echo"]))
+      expect(descriptions.get("healthcheck")).not.toBe("")
     })
   })
 
