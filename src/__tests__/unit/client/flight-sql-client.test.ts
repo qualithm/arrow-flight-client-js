@@ -7,8 +7,12 @@ import { describe, expect, it, vi } from "vitest"
 import { FlightDecodeError, FlightError } from "../../../client/errors.js"
 import type { FlightClient } from "../../../client/flight-client.js"
 import { FlightSqlClient } from "../../../client/flight-sql-client.js"
-import { encodeTableToFlightData } from "../../../client/ipc.js"
-import type { FlightData, FlightInfo } from "../../../gen/arrow/flight/Flight_pb.js"
+import { encodeRecordBatchesToFlightData, encodeTableToFlightData } from "../../../client/ipc.js"
+import {
+  type FlightData,
+  type FlightInfo,
+  FlightInfoSchema
+} from "../../../gen/arrow/flight/Flight_pb.js"
 import {
   ActionBeginTransactionResultSchema,
   ActionCreatePreparedStatementRequestSchema,
@@ -16,6 +20,7 @@ import {
   CommandStatementQuerySchema,
   DoPutUpdateResultSchema
 } from "../../../gen/arrow/flight/FlightSql_pb.js"
+import { collectFlightData } from "../../../testing/index.js"
 
 // Helper to create async iterables for testing
 async function* asyncIterable<T>(items: T[]): AsyncIterable<T> {
@@ -204,7 +209,8 @@ describe("FlightSqlClient", () => {
     it("fetches FlightInfo and streams data from endpoints", async () => {
       const mockFlightData = { dataHeader: new Uint8Array([1]), dataBody: new Uint8Array([2]) }
       const mockFlightInfo = {
-        endpoint: [{ ticket: { ticket: new Uint8Array([1, 2, 3]) } }]
+        endpoint: [{ ticket: { ticket: new Uint8Array([1, 2, 3]) } }],
+        schema: new Uint8Array()
       }
       const mockGetFlightInfo = vi.fn().mockResolvedValue(mockFlightInfo)
       const mockDoGet = vi.fn().mockReturnValue(asyncIterable([mockFlightData]))
@@ -324,6 +330,76 @@ describe("FlightSqlClient", () => {
       expect(mockDoGet).toHaveBeenCalled()
       expect(batches.length).toBeGreaterThan(0)
       expect(batches[0].schema.fields[0].name).toBe("id")
+    })
+  })
+
+  describe("an empty result", () => {
+    const { schema } = tableFromArrays({ id: new Int32Array(), total: new Float64Array() })
+
+    async function infoWith(endpoints: number): Promise<FlightInfo> {
+      const [{ dataHeader }] = await collectFlightData(encodeRecordBatchesToFlightData([], schema))
+      return create(FlightInfoSchema, {
+        // A schema message goes in FlightInfo with its length prefix; the decoder also takes it bare
+        schema: dataHeader,
+        endpoint: Array.from({ length: endpoints }, () => ({
+          ticket: { ticket: new Uint8Array() }
+        }))
+      })
+    }
+
+    const reads: [string, (client: FlightSqlClient) => Promise<Table>][] = [
+      ["query", async (client) => client.query("SELECT 1 WHERE false")],
+      [
+        "executePrepared",
+        async (client) =>
+          client.executePrepared({
+            handle: new Uint8Array([1]),
+            datasetSchema: new Uint8Array(),
+            parameterSchema: new Uint8Array()
+          })
+      ],
+      ["getCatalogs", async (client) => client.getCatalogs()]
+    ]
+
+    it.each(
+      reads.flatMap(([name, read]) => [0, 1].map((endpoints) => ({ name, endpoints, read })))
+    )("is an empty table from $name with $endpoints endpoints", async ({ endpoints, read }) => {
+      const client = new FlightSqlClient(
+        createMockFlightClient({
+          getFlightInfo: vi.fn().mockResolvedValue(await infoWith(endpoints)),
+          doGet: vi.fn(() => asyncIterable([]))
+        })
+      )
+      const table = await read(client)
+      expect(table.numRows).toBe(0)
+      expect(table.schema.fields.map(String)).toEqual(schema.fields.map(String))
+    })
+
+    it.each(reads)("from %s is refused when the stream has other columns", async (_name, read) => {
+      const rows = tableFromArrays({ other: new Int32Array([1]) })
+      const client = new FlightSqlClient(
+        createMockFlightClient({
+          getFlightInfo: vi.fn().mockResolvedValue(await infoWith(1)),
+          doGet: vi.fn(() => encodeTableToFlightData(rows))
+        })
+      )
+      await expect(read(client)).rejects.toBeInstanceOf(FlightDecodeError)
+    })
+
+    it("keeps rows whose FlightInfo has a schema that does not decode", async () => {
+      const rows = tableFromArrays({ id: new Int32Array([1]) })
+      const client = new FlightSqlClient(
+        createMockFlightClient({
+          getFlightInfo: vi.fn().mockResolvedValue(
+            create(FlightInfoSchema, {
+              schema: new Uint8Array(64).fill(7),
+              endpoint: [{ ticket: { ticket: new Uint8Array() } }]
+            })
+          ),
+          doGet: vi.fn(() => encodeTableToFlightData(rows))
+        })
+      )
+      expect((await client.query("SELECT 1")).numRows).toBe(1)
     })
   })
 
@@ -762,7 +838,8 @@ describe("FlightSqlClient", () => {
   describe("getCatalogs", () => {
     it("calls getFlightInfo with cmd descriptor", async () => {
       const mockFlightInfo = {
-        endpoint: [{ ticket: { ticket: new Uint8Array([1, 2, 3]) } }]
+        endpoint: [{ ticket: { ticket: new Uint8Array([1, 2, 3]) } }],
+        schema: new Uint8Array()
       }
       const mockGetFlightInfo = vi.fn().mockResolvedValue(mockFlightInfo)
       const mockDoGet = vi.fn().mockReturnValue(asyncIterable([]))
@@ -772,7 +849,7 @@ describe("FlightSqlClient", () => {
       })
       const client = new FlightSqlClient(mockFlight)
 
-      // Will throw due to no record batches, but we verify delegation happened
+      // Rejects, since neither the FlightInfo nor the stream has a schema
       await expect(client.getCatalogs()).rejects.toThrow()
 
       expect(mockGetFlightInfo).toHaveBeenCalledWith(
@@ -824,7 +901,8 @@ describe("FlightSqlClient", () => {
   describe("getDbSchemas", () => {
     it("calls getFlightInfo with cmd descriptor", async () => {
       const mockFlightInfo = {
-        endpoint: [{ ticket: { ticket: new Uint8Array([1, 2, 3]) } }]
+        endpoint: [{ ticket: { ticket: new Uint8Array([1, 2, 3]) } }],
+        schema: new Uint8Array()
       }
       const mockGetFlightInfo = vi.fn().mockResolvedValue(mockFlightInfo)
       const mockDoGet = vi.fn().mockReturnValue(asyncIterable([]))
@@ -834,7 +912,7 @@ describe("FlightSqlClient", () => {
       })
       const client = new FlightSqlClient(mockFlight)
 
-      // Will throw due to no record batches, but we verify delegation happened
+      // Rejects, since neither the FlightInfo nor the stream has a schema
       await expect(client.getDbSchemas({ catalog: "my_catalog" })).rejects.toThrow()
 
       expect(mockGetFlightInfo).toHaveBeenCalledWith(
@@ -848,7 +926,8 @@ describe("FlightSqlClient", () => {
   describe("getTables", () => {
     it("calls getFlightInfo with cmd descriptor", async () => {
       const mockFlightInfo = {
-        endpoint: [{ ticket: { ticket: new Uint8Array([1, 2, 3]) } }]
+        endpoint: [{ ticket: { ticket: new Uint8Array([1, 2, 3]) } }],
+        schema: new Uint8Array()
       }
       const mockGetFlightInfo = vi.fn().mockResolvedValue(mockFlightInfo)
       const mockDoGet = vi.fn().mockReturnValue(asyncIterable([]))
@@ -858,7 +937,7 @@ describe("FlightSqlClient", () => {
       })
       const client = new FlightSqlClient(mockFlight)
 
-      // Will throw due to no record batches, but we verify delegation happened
+      // Rejects, since neither the FlightInfo nor the stream has a schema
       await expect(client.getTables({ tableTypes: ["TABLE", "VIEW"] })).rejects.toThrow()
 
       expect(mockGetFlightInfo).toHaveBeenCalledWith(
@@ -872,7 +951,8 @@ describe("FlightSqlClient", () => {
   describe("getTableTypes", () => {
     it("calls getFlightInfo with cmd descriptor", async () => {
       const mockFlightInfo = {
-        endpoint: [{ ticket: { ticket: new Uint8Array([1, 2, 3]) } }]
+        endpoint: [{ ticket: { ticket: new Uint8Array([1, 2, 3]) } }],
+        schema: new Uint8Array()
       }
       const mockGetFlightInfo = vi.fn().mockResolvedValue(mockFlightInfo)
       const mockDoGet = vi.fn().mockReturnValue(asyncIterable([]))
@@ -882,7 +962,7 @@ describe("FlightSqlClient", () => {
       })
       const client = new FlightSqlClient(mockFlight)
 
-      // Will throw due to no record batches, but we verify delegation happened
+      // Rejects, since neither the FlightInfo nor the stream has a schema
       await expect(client.getTableTypes()).rejects.toThrow()
 
       expect(mockGetFlightInfo).toHaveBeenCalledWith(
@@ -896,7 +976,8 @@ describe("FlightSqlClient", () => {
   describe("getPrimaryKeys", () => {
     it("calls getFlightInfo with cmd descriptor", async () => {
       const mockFlightInfo = {
-        endpoint: [{ ticket: { ticket: new Uint8Array([1, 2, 3]) } }]
+        endpoint: [{ ticket: { ticket: new Uint8Array([1, 2, 3]) } }],
+        schema: new Uint8Array()
       }
       const mockGetFlightInfo = vi.fn().mockResolvedValue(mockFlightInfo)
       const mockDoGet = vi.fn().mockReturnValue(asyncIterable([]))
@@ -906,7 +987,7 @@ describe("FlightSqlClient", () => {
       })
       const client = new FlightSqlClient(mockFlight)
 
-      // Will throw due to no record batches, but we verify delegation happened
+      // Rejects, since neither the FlightInfo nor the stream has a schema
       await expect(
         client.getPrimaryKeys("users", { catalog: "my_catalog", dbSchema: "public" })
       ).rejects.toThrow()

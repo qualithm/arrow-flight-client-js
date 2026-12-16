@@ -20,6 +20,7 @@ import {
   type Schema,
   Struct,
   Table,
+  Type,
   type TypeMap,
   util
 } from "apache-arrow"
@@ -68,6 +69,20 @@ export type DecodeFlightDataOptions = {
    * @default true
    */
   validateValues?: boolean
+}
+
+/**
+ * Options for decoding FlightData messages into a Table.
+ */
+export type DecodeTableOptions = DecodeFlightDataOptions & {
+  /**
+   * The schema the stream should have, such as `decodeIpcSchema` gives for a
+   * `FlightInfo`. It becomes the schema of the empty Table a stream with no
+   * messages decodes to. A stream whose own schema has other field names, or
+   * other kinds of type, is refused; nullability, widths and dictionary
+   * encoding may differ, since servers describe those loosely.
+   */
+  schema?: Schema
 }
 
 /**
@@ -137,9 +152,11 @@ export async function* decodeFlightDataStream<T extends TypeMap = TypeMap>(
  * Collects all record batches from the stream and combines them into a single table.
  *
  * @param stream - Async iterable of FlightData messages
- * @param options - Whether to validate the decoded values
+ * @param options - The expected schema, and whether to validate the decoded values
  * @returns Arrow Table containing all data from the stream
- * @throws {FlightDecodeError} When the stream's bytes are not valid Arrow IPC
+ * @throws {FlightDecodeError} When the stream's bytes are not valid Arrow IPC,
+ * its schema disagrees with `options.schema`, or it has no messages and no
+ * `options.schema` is given
  *
  * @example
  * ```ts
@@ -150,20 +167,61 @@ export async function* decodeFlightDataStream<T extends TypeMap = TypeMap>(
  */
 export async function decodeFlightDataToTable<T extends TypeMap = TypeMap>(
   stream: AsyncIterable<FlightData>,
-  options?: DecodeFlightDataOptions
+  options?: DecodeTableOptions
 ): Promise<Table<T>> {
   const batches: RecordBatch<T>[] = []
 
   for await (const batch of decodeFlightDataStream<T>(stream, options)) {
+    if (options?.schema !== undefined && batch.schema !== batches.at(-1)?.schema) {
+      checkStreamSchema(batch.schema, options.schema)
+    }
     batches.push(batch)
   }
 
   if (batches.length === 0) {
-    throw new Error("no record batches received from stream")
+    if (options?.schema === undefined) {
+      throw new FlightDecodeError("no record batches received from stream, and no schema given")
+    }
+    return new Table<T>(options.schema as Schema<T>)
   }
 
   // Create table from the collected batches
   return new Table<T>(batches)
+}
+
+/**
+ * Check that a stream holds the columns its `FlightInfo` promised.
+ *
+ * @throws {FlightDecodeError} Naming the first field that differs
+ */
+function checkStreamSchema(actual: Schema, expected: Schema): void {
+  const describe = ({ fields }: Schema): string =>
+    fields.map((field) => `${field.name}: ${String(field.type as unknown)}`).join(", ")
+  const agrees =
+    actual.fields.length === expected.fields.length &&
+    actual.fields.every((field, i) => {
+      const other = expected.fields[i]
+      return (
+        field.name === other.name &&
+        typeKind(field.type as DataType) === typeKind(other.type as DataType)
+      )
+    })
+  if (!agrees) {
+    throw new FlightDecodeError(
+      `flight data has schema (${describe(actual)}), expected (${describe(expected)})`
+    )
+  }
+}
+
+/** A type's kind without its parameters, the same for any encoding of the same values. */
+function typeKind(type: DataType): Type {
+  if (DataType.isDictionary(type)) {
+    return typeKind(type.dictionary as DataType)
+  }
+  if (DataType.isLargeUtf8(type)) {
+    return Type.Utf8
+  }
+  return DataType.isLargeBinary(type) ? Type.Binary : type.typeId
 }
 
 /** Default cap on one FlightData message's header plus body: 2 MiB. */
@@ -614,11 +672,13 @@ export function* splitIpcStreamMessages(ipcBytes: Uint8Array): Generator<Uint8Ar
  * cannot be decoded afterwards.
  *
  * @param stream - Async iterable of FlightData messages
- * @returns The Arrow Schema, or undefined if the stream ends with no message
+ * @param fallback - Returned for a stream that ends with no message
+ * @returns The Arrow Schema, or `fallback` if the stream ends with no message
  * @throws {FlightDecodeError} When the first message is not a valid schema
  */
 export async function getSchemaFromFlightData(
-  stream: AsyncIterable<FlightData>
+  stream: AsyncIterable<FlightData>,
+  fallback?: Schema
 ): Promise<Schema | undefined> {
   for await (const { dataHeader, dataBody } of stream) {
     if (dataHeader.length === 0 && dataBody.length === 0) {
@@ -628,7 +688,46 @@ export async function getSchemaFromFlightData(
     return decodeSchemaHeader(dataHeader)
   }
 
-  return undefined
+  return fallback
+}
+
+/**
+ * Decode the IPC-encoded schema in a `FlightInfo.schema`,
+ * `SchemaResult.schema`, prepared statement or `table_schema` column of
+ * `getTables`.
+ *
+ * @param bytes - The encoded schema: one IPC message, with or without its length prefix
+ * @returns The Arrow Schema
+ * @throws {FlightDecodeError} When the bytes are not a valid schema message
+ *
+ * @example
+ * ```ts
+ * const info = await client.getFlightInfo(descriptor)
+ * const schema = decodeIpcSchema(info.schema)
+ * console.log(schema.fields.map((field) => field.name))
+ * ```
+ */
+export function decodeIpcSchema(bytes: Uint8Array): Schema {
+  const header = schemaHeader(bytes)
+  if (header.length === 0) {
+    throw new FlightDecodeError("schema has no bytes to decode")
+  }
+  checkIpcHeader(header, new Uint8Array())
+  return decodeSchemaHeader(header)
+}
+
+/** Strips the length prefix of a schema message: 8 bytes, 4 before Arrow 0.15, or none. */
+function schemaHeader(bytes: Uint8Array): Uint8Array {
+  if (bytes.length < 8) {
+    return bytes
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const first = view.getUint32(0, true)
+  const [start, length] = first === 0xffffffff ? [8, view.getUint32(4, true)] : [4, first]
+  // A bare flatbuffer starts with an offset to its root, which is never nearly its whole length
+  return start + length <= bytes.length && (start === 8 || start + length > bytes.length - 8)
+    ? bytes.subarray(start, start + length)
+    : bytes
 }
 
 /** Decodes an IPC message header that must hold a schema. */
