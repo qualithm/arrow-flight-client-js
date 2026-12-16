@@ -1,7 +1,7 @@
 import type * as http2 from "node:http2"
 
 import { create, toBinary } from "@bufbuild/protobuf"
-import { type Client, Code, createClient } from "@connectrpc/connect"
+import { type Client, Code, ConnectError, createClient } from "@connectrpc/connect"
 import { createGrpcTransport } from "@connectrpc/connect-node"
 
 import {
@@ -142,10 +142,12 @@ class CredentialProviderFailure extends Error {
  * client.close()
  * ```
  */
-export class FlightClient {
+export class FlightClient implements AsyncDisposable {
   readonly #options: ResolvedFlightClientOptions
   readonly #client: Client<typeof FlightService>
-  #closed = false
+  readonly #sessionManager: WindowedSessionManager
+  /** Aborted by `close()`; every call's signal derives from it. */
+  readonly #lifetime = new AbortController()
   #authenticated = false
   #authToken: string | undefined
   /** Credentials most recently resolved from `authProvider`, if configured. */
@@ -172,7 +174,7 @@ export class FlightClient {
     assertWindowSize("connectionWindowBytes", this.#options.connectionWindowBytes)
     assertWindowSize("streamWindowBytes", this.#options.streamWindowBytes)
 
-    const sessionManager = new WindowedSessionManager(
+    this.#sessionManager = new WindowedSessionManager(
       this.#options.url,
       {
         pingIntervalMs: this.#options.pingIntervalMs,
@@ -185,7 +187,7 @@ export class FlightClient {
 
     const transport = createGrpcTransport({
       baseUrl: this.#options.url,
-      sessionManager,
+      sessionManager: this.#sessionManager,
       readMaxBytes: this.#options.readMaxBytes,
       writeMaxBytes: this.#options.writeMaxBytes,
       sendCompression: this.#options.sendCompression,
@@ -206,7 +208,7 @@ export class FlightClient {
    * Whether the client has been closed.
    */
   get closed(): boolean {
-    return this.#closed
+    return this.#lifetime.signal.aborted
   }
 
   /**
@@ -217,11 +219,27 @@ export class FlightClient {
   }
 
   /**
-   * Close the client and release resources.
-   * After calling close, the client should not be used.
+   * Close the client for good: cancel every call in flight and close the
+   * connection.
+   *
+   * A pending call, and a stream being iterated, rejects at once with a
+   * `FlightCancelledError`, as does any call made afterwards. An upload still
+   * in flight may or may not have been applied by the server. This is teardown
+   * for the whole client; to cancel one call, pass a `signal` in its
+   * `CallOptions`.
    */
   close(): void {
-    this.#closed = true
+    if (this.closed) {
+      return
+    }
+    this.#lifetime.abort(new ConnectError("client is closed", Code.Canceled))
+    this.#sessionManager.close()
+  }
+
+  /** Closes the client when an `await using` scope ends. */
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.close()
+    return Promise.resolve()
   }
 
   /**
@@ -553,25 +571,29 @@ export class FlightClient {
   // ── Private helpers ──────────────────────────────────────────────────
 
   /**
-   * The signal and deadline to pass to connect for one call: the caller's
+   * The signal and deadline to pass to connect for one call. The signal aborts
+   * with the caller's or with the client. The deadline is the caller's
    * `timeoutMs` if given, else `defaultTimeoutMs`. `0` means no deadline,
    * since connect treats a deadline of 0 as already expired.
    */
   #callOptions(
     options: CallOptions | undefined,
     defaultTimeoutMs?: number
-  ): { signal?: AbortSignal; timeoutMs?: number } {
+  ): { signal: AbortSignal; timeoutMs?: number } {
     const timeoutMs = options?.timeoutMs ?? defaultTimeoutMs
     return {
-      signal: options?.signal,
+      signal: AbortSignal.any([
+        this.#lifetime.signal,
+        ...(options?.signal === undefined ? [] : [options.signal])
+      ]),
       timeoutMs: timeoutMs !== undefined && timeoutMs > 0 ? timeoutMs : undefined
     }
   }
 
   /** Throws if the client has been closed. */
   #assertOpen(): void {
-    if (this.#closed) {
-      throw new FlightError("client is closed")
+    if (this.closed) {
+      throw new FlightCancelledError("client is closed")
     }
   }
 
