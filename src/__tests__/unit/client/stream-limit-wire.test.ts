@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 
 import { create } from "@bufbuild/protobuf"
 import type { ConnectRouter } from "@connectrpc/connect"
-import { connectNodeAdapter } from "@connectrpc/connect-node"
+import { connectNodeAdapter, Http2SessionManager } from "@connectrpc/connect-node"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { FlightCancelledError, FlightConnectionError } from "../../../client/errors.js"
@@ -93,6 +93,7 @@ function connectTo(url: string): FlightClient {
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks()
   for (const client of clients.splice(0)) {
     client.close()
   }
@@ -145,15 +146,27 @@ describe("calls over the server's concurrent stream limit", () => {
   })
 
   it("follow a limit the server changes", async () => {
-    holdMs = 20
+    holdMs = 200
     const client = connectTo(await serve(10))
     await client.getFlightInfo(path)
-    await new Promise<void>((resolve) => {
+    const acknowledged = new Promise<void>((resolve) => {
       sessions[0].settings({ maxConcurrentStreams: 2 }, () => {
         resolve()
       })
     })
-    await Promise.all(Array.from({ length: 10 }, async () => client.getFlightInfo(path)))
+    // A Deno server holds the frame back on an idle session until something else is sent
+    await client.getFlightInfo(path)
+    await acknowledged
+
+    // Some runtimes queue streams over the limit too, so the server cannot tell who held them back
+    const request = vi.spyOn(Http2SessionManager.prototype, "request")
+    const calls = Array.from({ length: 10 }, async () => client.getFlightInfo(path))
+    await vi.waitFor(() => {
+      expect(open).toBe(2)
+    })
+    expect(request).toHaveBeenCalledTimes(2)
+    await Promise.all(calls)
+    expect(request).toHaveBeenCalledTimes(10)
     expect(mostOpen).toBe(2)
   })
 
