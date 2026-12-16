@@ -449,8 +449,8 @@ export class FlightSqlClient implements AsyncDisposable {
       type: FLIGHT_SQL_ACTIONS.CREATE_PREPARED_STATEMENT,
       body: requestBytes
     })) {
-      result = unpackMessage(ActionCreatePreparedStatementResultSchema, response.body)
-      break
+      // Read to the end: leaving early would cancel the action
+      result ??= unpackMessage(ActionCreatePreparedStatementResultSchema, response.body)
     }
 
     if (!result) {
@@ -627,8 +627,8 @@ export class FlightSqlClient implements AsyncDisposable {
       type: FLIGHT_SQL_ACTIONS.BEGIN_TRANSACTION,
       body: requestBytes
     })) {
-      result = unpackMessage(ActionBeginTransactionResultSchema, response.body)
-      break
+      // Read to the end: leaving early would cancel the action
+      result ??= unpackMessage(ActionBeginTransactionResultSchema, response.body)
     }
 
     if (!result) {
