@@ -1,3 +1,4 @@
+import { create } from "@bufbuild/protobuf"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import {
@@ -11,6 +12,7 @@ import {
   FlightTimeoutError
 } from "../../../client/errors.js"
 import type { Compression } from "../../../client/index.js"
+import { type FlightData, FlightDescriptorSchema } from "../../../gen/arrow/flight/Flight_pb.js"
 
 // Create mock implementations
 const mockGetFlightInfo = vi.fn()
@@ -59,23 +61,11 @@ vi.mock("../../../client/session-manager.js", () => ({
   WindowedSessionManager: mockSessionManager
 }))
 
-// Mock @bufbuild/protobuf for message creation
-vi.mock("@bufbuild/protobuf", () => ({
-  create: vi.fn((_schema, init) => init),
-  toBinary: vi.fn(() => new Uint8Array([1, 2, 3]))
-}))
-
-// Mock the generated proto module to avoid @bufbuild/protobuf import issues
-vi.mock("../../../gen/arrow/flight/Flight_pb.js", () => ({
-  FlightService: {},
-  BasicAuthSchema: {},
-  FlightDescriptorSchema: {}
-}))
-
 // Import after mocks are set up. Code/ConnectError come from the mocked module
 // (which re-exports the real ones); a static import would hoist above the mock
 // factories and hit their TDZ.
 const { FlightClient } = await import("../../../client/flight-client.js")
+const { FlightSqlClient } = await import("../../../client/flight-sql-client.js")
 const { Code, ConnectError } = await import("@connectrpc/connect")
 
 // Helper to create async iterables for testing
@@ -363,7 +353,7 @@ describe("FlightClient", () => {
 
       expect(result).toBe(mockInfo)
       expect(mockGetFlightInfo).toHaveBeenCalledWith(
-        { type: 1, path: ["test"] },
+        create(FlightDescriptorSchema, { type: 1, path: ["test"] }),
         expect.objectContaining({})
       )
     })
@@ -377,7 +367,7 @@ describe("FlightClient", () => {
 
       expect(result).toBe(mockInfo)
       expect(mockGetFlightInfo).toHaveBeenCalledWith(
-        { type: 2, cmd: new Uint8Array([1, 2, 3]) },
+        create(FlightDescriptorSchema, { type: 2, cmd: new Uint8Array([1, 2, 3]) }),
         expect.objectContaining({})
       )
     })
@@ -1941,6 +1931,98 @@ describe("FlightClient", () => {
 
       expect(seen).toHaveLength(1)
       expect(mockListFlights).toHaveBeenCalledTimes(1)
+      // Refreshed all the same, for the next call
+      expect(provider).toHaveBeenCalledTimes(2)
+    })
+
+    describe("a doPut whose token has expired", () => {
+      /** A server that accepts only `valid`, on every DoPut. */
+      function acceptOnly(valid: string): void {
+        // eslint-disable-next-line require-yield -- acknowledges nothing
+        mockDoPut.mockImplementation(async function* (
+          data: AsyncIterable<unknown>,
+          { headers }: { headers: Record<string, string> }
+        ) {
+          for await (const _ of data) {
+            // drain
+          }
+          if (headers.Authorization !== `Bearer ${valid}`) {
+            throw unauthenticated()
+          }
+        })
+      }
+
+      function rotatingProvider(): ReturnType<
+        typeof vi.fn<() => { type: "bearer"; token: string }>
+      > {
+        let issued = 0
+        return vi.fn(() => ({ type: "bearer" as const, token: `p-${String(++issued)}` }))
+      }
+
+      async function put(
+        client: InstanceType<typeof FlightClient>,
+        data: AsyncIterable<FlightData> = asyncIterable([])
+      ): Promise<void> {
+        for await (const _ of client.doPut(data)) {
+          // drain
+        }
+      }
+
+      it("refreshes for the next doPut, and never replays the stream", async () => {
+        const provider = rotatingProvider()
+        acceptOnly("p-2")
+        const client = new FlightClient({ url: "http://localhost:8815", authProvider: provider })
+        const opened = vi.fn()
+        const upload = {
+          [Symbol.asyncIterator]: () => {
+            opened()
+            return asyncIterable<FlightData>([])[Symbol.asyncIterator]()
+          }
+        }
+
+        await expect(put(client, upload)).rejects.toBeInstanceOf(FlightAuthError)
+        expect(provider).toHaveBeenCalledTimes(2)
+        expect(opened).toHaveBeenCalledTimes(1)
+        expect(mockDoPut).toHaveBeenCalledTimes(1)
+
+        await put(client)
+        expect(provider).toHaveBeenCalledTimes(2)
+      })
+
+      it("refreshes for the next Flight SQL update", async () => {
+        const provider = rotatingProvider()
+        acceptOnly("p-2")
+        const client = new FlightSqlClient(
+          new FlightClient({ url: "http://localhost:8815", authProvider: provider })
+        )
+
+        await expect(client.executeUpdate("DELETE FROM t")).rejects.toBeInstanceOf(FlightAuthError)
+        await client.executeUpdate("DELETE FROM t")
+        expect(provider).toHaveBeenCalledTimes(2)
+      })
+
+      it("refreshes once for rejections that arrive together or late", async () => {
+        const provider = rotatingProvider()
+        let release: () => void = () => undefined
+        const late = new Promise<void>((resolve) => {
+          release = resolve
+        })
+        acceptOnly("p-2")
+        const client = new FlightClient({ url: "http://localhost:8815", authProvider: provider })
+        async function* slow(): AsyncIterable<FlightData> {
+          await late
+          yield* []
+        }
+
+        const straggler = put(client, slow())
+        const results = await Promise.allSettled([put(client), put(client)])
+        expect(results.map(({ status }) => status)).toEqual(["rejected", "rejected"])
+        release()
+        await expect(straggler).rejects.toBeInstanceOf(FlightAuthError)
+
+        // Once at first use and once for all three rejections
+        expect(provider).toHaveBeenCalledTimes(2)
+      })
     })
 
     it("does not retry doPut, whose input stream cannot be replayed", async () => {
