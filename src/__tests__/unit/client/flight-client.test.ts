@@ -431,6 +431,22 @@ describe("FlightClient", () => {
         expect(error).toMatchObject({ cause: connectError })
       })
 
+      it("maps a call Bun 1.3 ends with its connection to FlightConnectionError", async () => {
+        const connectError = transportError(
+          Code.Internal,
+          new Error("Stream closed with error code NGHTTP2_CANCEL")
+        )
+        mockGetFlightInfo.mockRejectedValue(connectError)
+
+        const client = new FlightClient({ url: "http://localhost:8815" })
+        const error: unknown = await client
+          .getFlightInfo({ type: "path", path: ["test"] })
+          .catch((e: unknown) => e)
+
+        expect(FlightConnectionError.isError(error)).toBe(true)
+        expect(error).toMatchObject({ cause: connectError })
+      })
+
       it("maps an aborted call with a refused stream to FlightConnectionError", async () => {
         const connectError = transportError(
           Code.Aborted,
