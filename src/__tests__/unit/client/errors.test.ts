@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, expectTypeOf, it } from "vitest"
 
 import {
   FlightAuthError,
@@ -9,6 +9,7 @@ import {
   FlightMessageSizeError,
   FlightPermissionError,
   FlightServerError,
+  FlightStatusCode,
   FlightTimeoutError
 } from "../../../client/errors.js"
 
@@ -184,11 +185,11 @@ describe("FlightTimeoutError", () => {
 
 describe("FlightServerError", () => {
   it("creates error with message and code", () => {
-    const error = new FlightServerError("not found", "NOT_FOUND")
+    const error = new FlightServerError("not found", "not_found")
 
     expect(error.message).toBe("not found")
     expect(error.name).toBe("FlightServerError")
-    expect(error.code).toBe("NOT_FOUND")
+    expect(error.code).toBe(FlightStatusCode.NotFound)
     expect(error.details).toBeUndefined()
     expect(error.cause).toBeUndefined()
   })
@@ -196,23 +197,36 @@ describe("FlightServerError", () => {
   it("creates error with details", () => {
     const error = new FlightServerError(
       "invalid argument",
-      "INVALID_ARGUMENT",
+      "invalid_argument",
       "field X is required"
     )
 
-    expect(error.code).toBe("INVALID_ARGUMENT")
+    expect(error.code).toBe("invalid_argument")
     expect(error.details).toBe("field X is required")
+  })
+
+  it("types its code, so a comparison with another spelling does not compile", () => {
+    const { code } = new FlightServerError("not found", FlightStatusCode.NotFound)
+    expectTypeOf(code).toEqualTypeOf<FlightStatusCode>()
+    // @ts-expect-error -- the wire names are lowercase
+    expect(code === "NOT_FOUND").toBe(false)
+  })
+
+  it("names every grpc status code", () => {
+    // 16 codes besides OK
+    expect(Object.values(FlightStatusCode)).toHaveLength(16)
+    expect(Object.values(FlightStatusCode).every((code) => /^[a-z_]+$/.test(code))).toBe(true)
   })
 
   it("creates error with cause", () => {
     const cause = new Error("grpc error")
-    const error = new FlightServerError("server error", "INTERNAL", undefined, cause)
+    const error = new FlightServerError("server error", "internal", undefined, cause)
 
     expect(error.cause).toBe(cause)
   })
 
   it("is an instance of FlightError", () => {
-    const error = new FlightServerError("test", "TEST")
+    const error = new FlightServerError("test", "unknown")
 
     expect(error).toBeInstanceOf(FlightError)
     expect(error).toBeInstanceOf(FlightServerError)
@@ -220,7 +234,7 @@ describe("FlightServerError", () => {
 
   describe("isError", () => {
     it("returns true for FlightServerError instances", () => {
-      expect(FlightServerError.isError(new FlightServerError("test", "TEST"))).toBe(true)
+      expect(FlightServerError.isError(new FlightServerError("test", "unknown"))).toBe(true)
     })
 
     it("returns false for other error types", () => {

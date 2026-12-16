@@ -1,14 +1,4 @@
-import { describe, expect, it, vi } from "vitest"
-
-// Mock the ConnectRPC modules
-vi.mock("@connectrpc/connect", () => ({
-  createClient: vi.fn(() => ({}))
-}))
-
-vi.mock("@connectrpc/connect-node", () => ({
-  createGrpcTransport: vi.fn(() => ({})),
-  Http2SessionManager: vi.fn()
-}))
+import { describe, expect, it } from "vitest"
 
 describe("client barrel exports", () => {
   it("exports all expected symbols", async () => {
@@ -26,6 +16,7 @@ describe("client barrel exports", () => {
     expect(clientModule.FlightAuthError).toBeDefined()
     expect(clientModule.FlightTimeoutError).toBeDefined()
     expect(clientModule.FlightServerError).toBeDefined()
+    expect(clientModule.FlightStatusCode.NotFound).toBe("not_found")
     expect(clientModule.FlightCancelledError).toBeDefined()
     expect(clientModule.FlightMessageSizeError).toBeDefined()
 

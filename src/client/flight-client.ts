@@ -26,6 +26,8 @@ import {
   FlightMessageSizeError,
   FlightPermissionError,
   FlightServerError,
+  FlightStatusCode,
+  type FlightStatusDetail,
   FlightTimeoutError
 } from "./errors.js"
 import { WindowedSessionManager } from "./session-manager.js"
@@ -78,21 +80,31 @@ function assertWindowSize(name: string, value: number): void {
   }
 }
 
-/**
- * Render a ConnectRPC error code as the canonical lowercase wire name
- * (Code.NotFound → "not_found"), so FlightServerError.code stays readable now
- * that ConnectError carries the numeric Code enum rather than a string.
- */
-function connectCodeName(code: unknown): string {
-  if (typeof code === "number") {
-    const name = (Code as Record<number, string | undefined>)[code]
-    if (name !== undefined) {
-      return (
-        name[0].toLowerCase() + name.substring(1).replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`)
-      )
-    }
-  }
-  return String(code)
+/** The gRPC name of each ConnectRPC code, which spells one of them differently. */
+const STATUS_CODES: Record<Code, FlightStatusCode> = {
+  [Code.Canceled]: FlightStatusCode.Cancelled,
+  [Code.Unknown]: FlightStatusCode.Unknown,
+  [Code.InvalidArgument]: FlightStatusCode.InvalidArgument,
+  [Code.DeadlineExceeded]: FlightStatusCode.DeadlineExceeded,
+  [Code.NotFound]: FlightStatusCode.NotFound,
+  [Code.AlreadyExists]: FlightStatusCode.AlreadyExists,
+  [Code.PermissionDenied]: FlightStatusCode.PermissionDenied,
+  [Code.ResourceExhausted]: FlightStatusCode.ResourceExhausted,
+  [Code.FailedPrecondition]: FlightStatusCode.FailedPrecondition,
+  [Code.Aborted]: FlightStatusCode.Aborted,
+  [Code.OutOfRange]: FlightStatusCode.OutOfRange,
+  [Code.Unimplemented]: FlightStatusCode.Unimplemented,
+  [Code.Internal]: FlightStatusCode.Internal,
+  [Code.Unavailable]: FlightStatusCode.Unavailable,
+  [Code.DataLoss]: FlightStatusCode.DataLoss,
+  [Code.Unauthenticated]: FlightStatusCode.Unauthenticated
+}
+
+/** The details a server attached to an error, without any set locally to be sent. */
+function statusDetails({ details }: ConnectError): FlightStatusDetail[] {
+  return details.flatMap((detail) =>
+    "type" in detail ? [{ type: detail.type, value: detail.value }] : []
+  )
 }
 
 /** Node error codes that mean the connection itself was lost or refused. */
@@ -880,25 +892,22 @@ export class FlightClient implements AsyncDisposable {
    * matching FlightError subclass, or returns undefined for a server status.
    */
   #wrapTransportError(
-    error: Error & { code: unknown },
+    error: ConnectError,
     operation: string,
     timeoutMs: number | undefined
   ): FlightError | undefined {
     const message = `${operation} failed: ${error.message}`
-    switch (error.code) {
-      case Code.Unavailable:
-        return new FlightConnectionError(message, this.#options.url, error)
-      case Code.Aborted:
-        return isConnectionLoss(error)
-          ? new FlightConnectionError(message, this.#options.url, error)
-          : undefined
-      case Code.DeadlineExceeded:
-        return new FlightTimeoutError(message, timeoutMs ?? 0, error)
-      case Code.Canceled:
-        return new FlightCancelledError(message, error)
-      default:
-        return undefined
+    const { code } = error
+    if (code === Code.Unavailable || (code === Code.Aborted && isConnectionLoss(error))) {
+      return new FlightConnectionError(message, this.#options.url, error)
     }
+    if (code === Code.DeadlineExceeded) {
+      return new FlightTimeoutError(message, timeoutMs ?? 0, error)
+    }
+    if (code === Code.Canceled) {
+      return new FlightCancelledError(message, error)
+    }
+    return undefined
   }
 
   /**
@@ -911,29 +920,23 @@ export class FlightClient implements AsyncDisposable {
       return error
     }
 
-    // Handle ConnectRPC errors
-    if (error instanceof Error && "code" in error) {
-      // ConnectError carries the numeric Code enum (Code.Unauthenticated is 16),
-      // never the uppercase name — comparing against "UNAUTHENTICATED" never
-      // matches and silently disables the auth-rejection re-handshake.
-      const connectError = error as Error & { code: unknown; rawMessage?: string }
-
-      if (connectError.code === Code.Unauthenticated) {
-        return new FlightAuthError(`${operation} failed: ${connectError.message}`, error)
+    if (error instanceof ConnectError) {
+      if (error.code === Code.Unauthenticated) {
+        return new FlightAuthError(`${operation} failed: ${error.message}`, error)
       }
       // A verdict on a valid identity, so never a reason to refresh credentials
-      if (connectError.code === Code.PermissionDenied) {
-        return new FlightPermissionError(`${operation} failed: ${connectError.message}`, error)
+      if (error.code === Code.PermissionDenied) {
+        return new FlightPermissionError(`${operation} failed: ${error.message}`, error)
       }
 
-      const transportError = this.#wrapTransportError(connectError, operation, timeoutMs)
+      const transportError = this.#wrapTransportError(error, operation, timeoutMs)
       if (transportError !== undefined) {
         return transportError
       }
 
-      const rawMessage = connectError.rawMessage ?? connectError.message
+      const { rawMessage } = error
       const limit =
-        connectError.code === Code.ResourceExhausted
+        error.code === Code.ResourceExhausted
           ? MESSAGE_LIMIT_PATTERN.exec(rawMessage)?.[1]
           : undefined
       if (limit === "readMaxBytes" || limit === "writeMaxBytes") {
@@ -946,10 +949,11 @@ export class FlightClient implements AsyncDisposable {
       }
 
       return new FlightServerError(
-        `${operation} failed: ${connectError.message}`,
-        connectCodeName(connectError.code),
-        connectError.rawMessage,
-        error
+        `${operation} failed: ${error.message}`,
+        STATUS_CODES[error.code],
+        rawMessage,
+        error,
+        statusDetails(error)
       )
     }
 
