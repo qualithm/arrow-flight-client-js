@@ -145,8 +145,8 @@ for the same identity would not change it.
 
 Two calls are not retried: `doPut`, because its input stream has already been partly consumed and
 cannot be replayed, and any server stream that had already delivered a message before the rejection,
-which would otherwise repeat its opening messages. Both surface `FlightAuthError` for the caller to
-retry.
+which would otherwise repeat its opening messages. Both refresh the credentials and then surface
+`FlightAuthError`, so the caller can retry at once.
 
 If the provider itself throws or rejects, the call fails with a `FlightAuthError` naming the
 operation, with the provider's error as its `cause`.

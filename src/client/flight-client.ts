@@ -158,6 +158,8 @@ export class FlightClient implements AsyncDisposable {
   #authToken: string | undefined
   /** Credentials most recently resolved from `authProvider`, if configured. */
   #currentAuth: AuthOptions | undefined
+  /** Counts the times credentials came into force, to tell which ones a call was sent with. */
+  #authGeneration = 0
   /** Coalesces concurrent refreshes so a burst of rejections triggers one handshake. */
   #refreshInFlight: Promise<string | undefined> | undefined
 
@@ -541,6 +543,9 @@ export class FlightClient implements AsyncDisposable {
    * @param data - Async iterable of FlightData messages to upload (include descriptor in first message)
    * @param options - Per-call signal and deadline; no deadline by default
    * @yields PutResult messages from the server
+   * @throws {FlightAuthError} If the server rejects the credentials. The upload
+   * is not replayed, but an `authProvider` has refreshed them by then, so the
+   * caller can upload again at once.
    *
    * @example
    * ```ts
@@ -570,9 +575,8 @@ export class FlightClient implements AsyncDisposable {
   async *doPut(data: AsyncIterable<FlightData>, options?: CallOptions): AsyncIterable<PutResult> {
     this.#assertOpen()
     const call = this.#callOptions(options)
-    // No re-auth retry here: the caller's stream has already been partly drained
-    // by the time a rejection arrives, and it cannot be replayed.
     await this.#ensureAuth("doPut")
+    const generation = this.#authGeneration
     try {
       const stream = this.#client.doPut(data, {
         ...call,
@@ -582,7 +586,13 @@ export class FlightClient implements AsyncDisposable {
         yield result
       }
     } catch (error) {
-      throw this.#wrapError(error, "doPut", call.timeoutMs)
+      const wrapped = this.#wrapError(error, "doPut", call.timeoutMs)
+      // Refreshed for the caller's next upload, but not replayed: the stream has
+      // already been partly drained by the time a rejection arrives
+      if (this.#canReauth(wrapped)) {
+        await this.#refreshRejectedAuth("doPut", generation)
+      }
+      throw wrapped
     }
   }
 
@@ -713,6 +723,16 @@ export class FlightClient implements AsyncDisposable {
     }
   }
 
+  /**
+   * Refreshes the credentials a rejected call was sent with, unless another
+   * call's rejection already has.
+   */
+  async #refreshRejectedAuth(operation: string, generation: number): Promise<void> {
+    if (generation === this.#authGeneration) {
+      await this.#refreshAuth(operation)
+    }
+  }
+
   /** Calls the provider and applies the credentials it returns. */
   async #resolveFromProvider(): Promise<string | undefined> {
     const provider = this.#options.authProvider
@@ -734,6 +754,7 @@ export class FlightClient implements AsyncDisposable {
     this.#currentAuth = auth
     this.#authToken = sessionToken
     this.#authenticated = auth.type !== "none"
+    this.#authGeneration++
     return sessionToken ?? bearerToken(auth)
   }
 
@@ -749,6 +770,7 @@ export class FlightClient implements AsyncDisposable {
     timeoutMs: number | undefined
   ): Promise<T> {
     await this.#ensureAuth(operation)
+    const generation = this.#authGeneration
 
     try {
       return await call()
@@ -757,7 +779,7 @@ export class FlightClient implements AsyncDisposable {
       if (!this.#canReauth(wrapped)) {
         throw wrapped
       }
-      await this.#refreshAuth(operation)
+      await this.#refreshRejectedAuth(operation, generation)
     }
 
     try {
@@ -773,7 +795,8 @@ export class FlightClient implements AsyncDisposable {
    *
    * Only retries when the rejection arrives before any message, since a
    * consumer that has already seen part of a stream would otherwise see the
-   * opening messages twice.
+   * opening messages twice. A later rejection still refreshes the credentials
+   * for the next call.
    */
   async *#streamWithReauth<T>(
     operation: string,
@@ -781,6 +804,7 @@ export class FlightClient implements AsyncDisposable {
     timeoutMs: number | undefined
   ): AsyncIterable<T> {
     await this.#ensureAuth(operation)
+    const generation = this.#authGeneration
 
     let yielded = false
     try {
@@ -791,10 +815,13 @@ export class FlightClient implements AsyncDisposable {
       return
     } catch (error) {
       const wrapped = this.#wrapError(error, operation, timeoutMs)
-      if (yielded || !this.#canReauth(wrapped)) {
+      if (!this.#canReauth(wrapped)) {
         throw wrapped
       }
-      await this.#refreshAuth(operation)
+      await this.#refreshRejectedAuth(operation, generation)
+      if (yielded) {
+        throw wrapped
+      }
     }
 
     try {
