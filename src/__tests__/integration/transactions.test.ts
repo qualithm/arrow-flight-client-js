@@ -1,23 +1,51 @@
 /**
  * Integration tests for Flight SQL transactions.
  *
- * Requires a running Arrow Flight SQL server with transaction support.
+ * Requires a running Arrow Flight SQL server. The suite is skipped on one that
+ * does not support transactions, where only the refusal is checked.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
 
-import { createFlightSqlClient, type FlightSqlClient, type Transaction } from "../../client"
-import { config, isFlightAvailable } from "./config"
+import {
+  createFlightSqlClient,
+  FlightServerError,
+  type FlightSqlClient,
+  FlightStatusCode,
+  type Transaction
+} from "../../client"
+import { config, serverAvailable } from "./config"
 
-describe("Transactions Integration", () => {
+/** The error the server refuses to begin a transaction with, if it does. */
+async function transactionRefusal(): Promise<unknown> {
+  const client = createFlightSqlClient({
+    url: config.url,
+    auth: { type: "basic", credentials: config.credentials.admin }
+  })
+  try {
+    await client.authenticate()
+    await client.rollback(await client.beginTransaction())
+    return undefined
+  } catch (error) {
+    return error
+  } finally {
+    client.close()
+  }
+}
+
+const refusal = serverAvailable ? await transactionRefusal() : undefined
+const unsupported =
+  refusal instanceof FlightServerError && refusal.code === FlightStatusCode.Unimplemented
+
+describe.skipIf(!serverAvailable || !unsupported)("Transactions on a server without them", () => {
+  it("surfaces the refusal with its message", () => {
+    expect((refusal as FlightServerError).message).toContain("transactions are not supported")
+  })
+})
+
+describe.skipIf(!serverAvailable || unsupported)("Transactions Integration", () => {
   let client: FlightSqlClient
-  let available: boolean
 
   beforeAll(async () => {
-    available = await isFlightAvailable()
-    if (!available) {
-      return
-    }
-
     client = createFlightSqlClient({
       url: config.url,
       auth: {
@@ -29,9 +57,7 @@ describe("Transactions Integration", () => {
   })
 
   afterAll(() => {
-    if (available) {
-      client.close()
-    }
+    client.close()
   })
 
   describe("beginTransaction", () => {
@@ -39,7 +65,7 @@ describe("Transactions Integration", () => {
 
     afterEach(async () => {
       // Clean up any open transaction
-      if (transaction !== null && available) {
+      if (transaction !== null) {
         try {
           await client.rollback(transaction)
         } catch {
@@ -50,10 +76,6 @@ describe("Transactions Integration", () => {
     })
 
     it("begins a transaction", async () => {
-      if (!available) {
-        return
-      }
-
       transaction = await client.beginTransaction()
 
       expect(transaction.id).toBeDefined()
@@ -61,10 +83,6 @@ describe("Transactions Integration", () => {
     })
 
     it("begins multiple transactions", async () => {
-      if (!available) {
-        return
-      }
-
       const transaction1 = await client.beginTransaction()
       const transaction2 = await client.beginTransaction()
 
@@ -81,10 +99,6 @@ describe("Transactions Integration", () => {
 
   describe("commit and rollback", () => {
     it("commits a transaction", async () => {
-      if (!available) {
-        return
-      }
-
       const transaction = await client.beginTransaction()
 
       // Commit should succeed (even without executing anything)
@@ -92,10 +106,6 @@ describe("Transactions Integration", () => {
     })
 
     it("rolls back a transaction", async () => {
-      if (!available) {
-        return
-      }
-
       const transaction = await client.beginTransaction()
 
       // Rollback should succeed (even without executing anything)
@@ -103,10 +113,6 @@ describe("Transactions Integration", () => {
     })
 
     it("commits a transaction with pending updates", async () => {
-      if (!available) {
-        return
-      }
-
       const transaction = await client.beginTransaction()
 
       // Execute updates within the transaction
@@ -127,10 +133,6 @@ describe("Transactions Integration", () => {
     })
 
     it("rolls back a transaction with pending updates", async () => {
-      if (!available) {
-        return
-      }
-
       const transaction = await client.beginTransaction()
 
       // Execute updates within the transaction
@@ -147,10 +149,6 @@ describe("Transactions Integration", () => {
 
   describe("query within transaction", () => {
     it("executes query within transaction", async () => {
-      if (!available) {
-        return
-      }
-
       const transaction = await client.beginTransaction()
 
       try {
