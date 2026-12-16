@@ -301,6 +301,19 @@ for await (const batch of decodeFlightDataStream(encodeTableToFlightData(table))
 }
 ```
 
+`decodeIpcSchema` decodes the schema in a `FlightInfo`, a `SchemaResult`, a prepared statement or
+the `table_schema` column of `getTables({ includeSchema: true })`:
+
+```ts
+import { decodeIpcSchema } from "@qualithm/arrow-flight-client"
+
+const info = await client.getFlightInfo({ type: "path", path: ["my", "dataset"] })
+const columns = decodeIpcSchema(info.schema).fields.map((field) => field.name)
+```
+
+A stream with no messages has no schema of its own. Pass one to decode it to an empty table, as
+Flight SQL queries do: `decodeFlightDataToTable(stream, { schema: decodeIpcSchema(info.schema) })`.
+
 Decoding checks the offsets of every string, binary, list and map column and the indices of every
 dictionary column, and rejects with a `FlightDecodeError` naming the field when they are corrupt or
 a dictionary is missing. apache-arrow would read them as wrong, empty or null values without an
