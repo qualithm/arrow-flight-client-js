@@ -1,12 +1,17 @@
 import * as http2 from "node:http2"
 import type { AddressInfo } from "node:net"
 
-import { create } from "@bufbuild/protobuf"
-import type { ConnectRouter } from "@connectrpc/connect"
+import { create, fromBinary } from "@bufbuild/protobuf"
+import { StringValueSchema } from "@bufbuild/protobuf/wkt"
+import { Code, ConnectError, type ConnectRouter } from "@connectrpc/connect"
 import { connectNodeAdapter } from "@connectrpc/connect-node"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
-import { FlightMessageSizeError } from "../../../client/errors.js"
+import {
+  FlightMessageSizeError,
+  FlightServerError,
+  FlightStatusCode
+} from "../../../client/errors.js"
 import { FlightClient } from "../../../client/flight-client.js"
 import { FlightDataSchema, FlightService } from "../../../gen/arrow/flight/Flight_pb.js"
 
@@ -15,6 +20,11 @@ const MiB = 1024 * 1024
 // A Flight server whose DoGet answers with one FlightData whose body is as many bytes as the ticket's first byte in MiB.
 function routes(router: ConnectRouter): void {
   router.service(FlightService, {
+    getFlightInfo() {
+      throw new ConnectError("no such table", Code.NotFound, undefined, [
+        { desc: StringValueSchema, value: { value: "tables/missing" } }
+      ])
+    },
     async *doGet(ticket) {
       yield await Promise.resolve(
         create(FlightDataSchema, { dataBody: new Uint8Array(ticket.ticket[0] * MiB) })
@@ -84,5 +94,22 @@ describe("FlightClient message size over the wire", () => {
     const client = new FlightClient({ url, readMaxBytes: 2 * MiB })
 
     await expect(collect(client, 1)).resolves.toBe(MiB)
+  })
+})
+
+describe("FlightClient server errors over the wire", () => {
+  it("carries the status code, the server's message and the details it attached", async () => {
+    const client = new FlightClient({ url })
+    const error: unknown = await client
+      .getFlightInfo({ type: "path", path: ["missing"] })
+      .catch((caught: unknown) => caught)
+
+    expect(error).toBeInstanceOf(FlightServerError)
+    const { code, message, details, statusDetails } = error as FlightServerError
+    expect(code).toBe(FlightStatusCode.NotFound)
+    expect(message).toBe("getFlightInfo failed: [not_found] no such table")
+    expect(details).toBe("no such table")
+    expect(statusDetails.map(({ type }) => type)).toEqual([StringValueSchema.typeName])
+    expect(fromBinary(StringValueSchema, statusDetails[0].value).value).toBe("tables/missing")
   })
 })

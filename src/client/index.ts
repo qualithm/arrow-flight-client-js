@@ -21,6 +21,8 @@ export {
   FlightMessageSizeError,
   FlightPermissionError,
   FlightServerError,
+  FlightStatusCode,
+  type FlightStatusDetail,
   FlightTimeoutError
 } from "./errors.js"
 
