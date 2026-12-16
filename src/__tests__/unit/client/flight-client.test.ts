@@ -62,7 +62,7 @@ const mockSessionManager = vi.fn(function (this: { close: () => void }) {
   this.close = mockSessionManagerClose
 })
 vi.mock("../../../client/session-manager.js", () => ({
-  WindowedSessionManager: mockSessionManager
+  ClientSessionManager: mockSessionManager
 }))
 
 // Import after mocks are set up. Code/ConnectError come from the mocked module
