@@ -34,6 +34,7 @@ import {
 import { FlightDecodeError, FlightError } from "./errors.js"
 import { FlightClient } from "./flight-client.js"
 import {
+  checkBatchSchemas,
   decodeFlightDataStream,
   decodeFlightDataToTable,
   type EncodeFlightDataOptions,
@@ -500,8 +501,9 @@ export class FlightSqlClient {
    * @param parameters - Optional parameter values as RecordBatches
    * @param options - Size cap for each parameter FlightData message
    * @returns Update result with affected row count
-   * @throws {FlightError} If `maxFlightDataBytes` is not a positive integer,
-   * or one parameter row alone encodes to a message over it
+   * @throws {FlightError} If a parameter batch's schema differs from the
+   * first one's, `maxFlightDataBytes` is not a positive integer, or one
+   * parameter row alone encodes to a message over it
    */
   async executePreparedUpdate(
     statement: PreparedStatement,
@@ -527,6 +529,8 @@ export class FlightSqlClient {
 
       if (batchArray.length > 0) {
         const { schema } = batchArray[0]
+        // Refused here, before the DoPut opens, so the server never sees part of them
+        checkBatchSchemas(batchArray, schema)
 
         // Wrap encoded data with descriptor
         async function* withDescriptor(

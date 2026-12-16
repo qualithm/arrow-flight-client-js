@@ -20,7 +20,8 @@ import {
   type Schema,
   Struct,
   Table,
-  type TypeMap
+  type TypeMap,
+  util
 } from "apache-arrow"
 
 import type { FlightData } from "../gen/arrow/flight/Flight_pb.js"
@@ -173,12 +174,16 @@ export type EncodeFlightDataOptions = {
  * A batch whose messages would exceed `maxFlightDataBytes` is split into row
  * ranges that fit.
  *
+ * Every batch must match `schema` exactly: the same field names, types,
+ * dictionary ids and nullability, in the same order.
+ *
  * @param batches - Async iterable of RecordBatch objects to encode
  * @param schema - Arrow Schema for the data
  * @param options - Message size cap
  * @yields FlightData messages
- * @throws {FlightError} If `maxFlightDataBytes` is not a positive integer, or
- * one row alone encodes to a message over it
+ * @throws {FlightError} If a batch does not match `schema`, naming the batch
+ * and the first field that differs, `maxFlightDataBytes` is not a positive
+ * integer, or one row alone encodes to a message over it
  *
  * @example
  * ```ts
@@ -201,6 +206,7 @@ export async function* encodeRecordBatchesToFlightData(
   for await (const batch of batches) {
     batchArray.push(batch)
   }
+  checkBatchSchemas(batchArray, schema)
 
   const pieces: RecordBatch[] = []
   for (const batch of batchArray) {
@@ -214,24 +220,60 @@ export async function* encodeRecordBatchesToFlightData(
   // The IPC stream already holds them as separate messages — split at the
   // message boundaries so the server decoder sees one logical message per
   // FlightData rather than an unparseable concatenated blob.
-  let recordBatchMessages = 0
   for (const messageBytes of splitIpcStreamMessages(ipcBytes)) {
-    const flightData = createFlightData(messageBytes)
-    if (flightData.dataHeader.length > 0 && Message.decode(flightData.dataHeader).isRecordBatch()) {
-      recordBatchMessages++
-    }
-    yield flightData
+    yield createFlightData(messageBytes)
   }
+}
 
-  // `RecordBatchWriter.write` ignores a payload that is not `instanceof` its own
-  // copy of apache-arrow's RecordBatch, so a duplicate install silently encodes
-  // zero rows instead of failing. Catch that here rather than shipping an empty
-  // DoPut the server will accept as a no-op.
-  if (batchArray.length > 0 && recordBatchMessages === 0) {
-    throw new Error(
-      "encoded no record batches from a non-empty input: the RecordBatch objects came from a different copy of apache-arrow than this client uses. Ensure a single apache-arrow instance is installed"
-    )
+/**
+ * Check that every batch can be written under `schema`.
+ *
+ * `RecordBatchWriter.write` drops a batch whose schema differs and one that is
+ * not `instanceof` its own copy of apache-arrow's RecordBatch, so both would
+ * otherwise upload fewer rows than the caller gave, with no error.
+ *
+ * @internal Not part of the package's public API
+ * @throws {FlightError} Naming the first batch that does not match, and how
+ */
+export function checkBatchSchemas(batches: readonly RecordBatch[], schema: Schema): void {
+  batches.forEach((batch: unknown, index) => {
+    if (!(batch instanceof RecordBatch)) {
+      throw new FlightError(
+        `record batch ${String(index)} came from a different copy of apache-arrow than this client uses. Ensure a single apache-arrow instance is installed`
+      )
+    }
+    if (!util.compareSchemas(schema, batch.schema)) {
+      throw new FlightError(
+        `record batch ${String(index)} does not match the schema: ${schemaDifference(batch.schema, schema)}`
+      )
+    }
+  })
+}
+
+/** Describe the first field in which a batch's schema differs from the declared one. */
+function schemaDifference(actual: Schema, declared: Schema): string {
+  const index = declared.fields.findIndex(
+    (field, i) => !util.compareFields(field, actual.fields.at(i))
+  )
+  const expected = declared.fields.at(index)
+  const found = actual.fields.at(index)
+  if (index === -1 || expected === undefined || found === undefined) {
+    return `it has ${String(actual.fields.length)} fields, the schema declares ${String(declared.fields.length)}`
   }
+  if (found.name !== expected.name) {
+    return `field ${String(index)} is named "${found.name}", the schema declares "${expected.name}"`
+  }
+  if (found.nullable !== expected.nullable) {
+    const nullability = (nullable: boolean): string => (nullable ? "nullable" : "not nullable")
+    return `nullability differs for field "${found.name}": it is ${nullability(found.nullable)}, the schema declares ${nullability(expected.nullable)}`
+  }
+  return `field "${found.name}" has type ${typeName(found.type as DataType)}, the schema declares ${typeName(expected.type as DataType)}`
+}
+
+/** A type's name, with the dictionary id its own `toString` leaves out. */
+function typeName(type: DataType): string {
+  const name = String(type as unknown)
+  return DataType.isDictionary(type) ? `${name} with id ${String(type.id)}` : name
 }
 
 /**
