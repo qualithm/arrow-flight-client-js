@@ -162,7 +162,11 @@ export class ClientSessionManager extends Http2SessionManager {
     state.open++
     // The server's settings precede anything else it sends, so any answer means they are in
     const settle = (): void => {
-      state.limit ??= session.remoteSettings.maxConcurrentStreams ?? Number.POSITIVE_INFINITY
+      // Null on Bun 1.3 when the connection closes before they arrive; the limit stays unknown
+      const settings = session.remoteSettings as http2.Settings | null
+      if (settings !== null) {
+        state.limit ??= settings.maxConcurrentStreams ?? Number.POSITIVE_INFINITY
+      }
       this.#admitWaiting()
     }
     stream.once("response", settle)
