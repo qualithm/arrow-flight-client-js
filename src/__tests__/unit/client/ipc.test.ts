@@ -156,6 +156,55 @@ describe("IPC encoding/decoding utilities", () => {
     })
   })
 
+  describe("encodeRecordBatchesToFlightData from a lazy source", () => {
+    it("sends the schema, then each batch before the next is pulled", async () => {
+      const events: string[] = []
+      const table = createTestTable()
+      async function* source(): AsyncGenerator<RecordBatch> {
+        for (let i = 0; i < 3; i++) {
+          events.push(`pull ${String(i)}`)
+          yield await Promise.resolve(table.batches[0])
+        }
+      }
+      for await (const _ of encodeRecordBatchesToFlightData(source(), table.schema)) {
+        events.push("send")
+      }
+      expect(events).toEqual(["send", "pull 0", "send", "pull 1", "send", "pull 2", "send"])
+    })
+
+    it("starts uploading a source with no end, and closes it when left", async () => {
+      let closed = false
+      const table = createTestTable()
+      async function* endless(): AsyncGenerator<RecordBatch> {
+        try {
+          for (;;) {
+            yield await Promise.resolve(table.batches[0])
+          }
+        } finally {
+          closed = true
+        }
+      }
+      let messages = 0
+      for await (const _ of encodeRecordBatchesToFlightData(endless(), table.schema)) {
+        if (++messages === 3) {
+          break
+        }
+      }
+      expect(closed).toBe(true)
+    })
+
+    it("yields views of one buffer per batch", async () => {
+      const table = createTestTable()
+      const messages: FlightData[] = []
+      for await (const data of encodeRecordBatchesToFlightData(table.batches, table.schema)) {
+        messages.push(data)
+      }
+      const [, batch] = messages
+      expect(batch.dataBody.length).toBeGreaterThan(0)
+      expect(batch.dataBody.buffer).toBe(batch.dataHeader.buffer)
+    })
+  })
+
   describe("encodeRecordBatchesToFlightData schema checks", () => {
     function emptyBatch(...fields: Field[]): RecordBatch {
       return new RecordBatch(
@@ -177,7 +226,7 @@ describe("IPC encoding/decoding utilities", () => {
     async function encodeError(batches: RecordBatch[], schema: Schema): Promise<unknown> {
       const yielded: FlightData[] = []
       try {
-        for await (const data of encodeRecordBatchesToFlightData(asyncIterable(batches), schema)) {
+        for await (const data of encodeRecordBatchesToFlightData(batches, schema)) {
           yielded.push(data)
         }
       } catch (error) {
@@ -221,6 +270,19 @@ describe("IPC encoding/decoding utilities", () => {
         "message",
         `record batch 0 does not match the schema: ${difference}`
       )
+    })
+
+    it("checks a lazy source's batches as they arrive", async () => {
+      const yielded: FlightData[] = []
+      await expect(
+        (async () => {
+          const encoded = encodeRecordBatchesToFlightData(asyncIterable([long, int]), long.schema)
+          for await (const data of encoded) {
+            yielded.push(data)
+          }
+        })()
+      ).rejects.toThrow("record batch 1 does not match the schema")
+      expect(yielded).toHaveLength(2)
     })
 
     it("names a difference in dictionary id", async () => {

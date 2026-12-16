@@ -118,6 +118,11 @@ function isConnectionLoss(error: unknown): boolean {
   return false
 }
 
+/** The token bearer credentials carry, if they are bearer credentials with one. */
+function bearerToken(auth: AuthOptions | undefined): string | undefined {
+  return auth?.type === "bearer" && auth.token !== "" ? auth.token : undefined
+}
+
 /** A rejection from `authProvider`, kept apart so each caller can name its own operation. */
 class CredentialProviderFailure extends Error {
   constructor(cause: unknown) {
@@ -256,11 +261,27 @@ export class FlightClient implements AsyncDisposable {
    */
   async handshake(payload?: Uint8Array, options?: CallOptions): Promise<string> {
     this.#assertOpen()
+    const token = await this.#requestSessionToken(this.#effectiveAuth(), payload, options)
+    this.#authToken = token
+    this.#authenticated = true
+    return token
+  }
+
+  /**
+   * Runs the Handshake RPC and returns the session token, leaving the
+   * credentials in force as they are.
+   *
+   * @param auth - The credentials to present
+   * @param payload - Raw handshake payload, else built from basic credentials
+   */
+  async #requestSessionToken(
+    auth: AuthOptions | undefined,
+    payload?: Uint8Array,
+    options?: CallOptions
+  ): Promise<string> {
     const call = this.#callOptions(options, this.#options.timeoutMs)
 
-    // Use provided payload or build from basic auth credentials
     let handshakePayload = payload
-    const auth = this.#effectiveAuth()
     if (!handshakePayload && auth?.type === "basic") {
       const basicAuth = create(BasicAuthSchema, {
         username: auth.credentials.username,
@@ -291,7 +312,7 @@ export class FlightClient implements AsyncDisposable {
       // The session token is what this handshake replaces, so never present it
       const stream = this.#client.handshake(requests(), {
         ...call,
-        headers: this.#getRequestHeaders({ includeSessionToken: false })
+        headers: this.#headersWithToken(bearerToken(auth))
       })
 
       let response: HandshakeResponse | undefined
@@ -305,11 +326,7 @@ export class FlightClient implements AsyncDisposable {
       }
 
       // Extract token from response payload (typically Bearer token)
-      const token = new TextDecoder().decode(response.payload)
-      this.#authToken = token
-      this.#authenticated = true
-
-      return token
+      return new TextDecoder().decode(response.payload)
     } catch (error) {
       if (FlightError.isError(error)) {
         throw error
@@ -640,10 +657,15 @@ export class FlightClient implements AsyncDisposable {
   }
 
   /** Returns headers for requests, with the authorization value resolved for this call. */
-  #getRequestHeaders({ includeSessionToken = true } = {}): Record<string, string> {
-    const headers: Record<string, string> = { ...this.#options.headers }
+  #getRequestHeaders(): Record<string, string> {
+    // The handshake session token, else the credentials in force
+    const session = this.#authToken === "" ? undefined : this.#authToken
+    return this.#headersWithToken(session ?? bearerToken(this.#effectiveAuth()))
+  }
 
-    const token = this.#requestToken(includeSessionToken)
+  /** The configured headers, with a bearer token in place of any authorization header. */
+  #headersWithToken(token: string | undefined): Record<string, string> {
+    const headers: Record<string, string> = { ...this.#options.headers }
     if (token === undefined) {
       return headers
     }
@@ -653,24 +675,16 @@ export class FlightClient implements AsyncDisposable {
     return { ...Object.fromEntries(rest), Authorization: `Bearer ${token}` }
   }
 
-  /** The bearer token for a request: the handshake session token, else the credentials in force. */
-  #requestToken(includeSessionToken: boolean): string | undefined {
-    if (includeSessionToken && this.#authToken !== undefined && this.#authToken !== "") {
-      return this.#authToken
-    }
-    const auth = this.#effectiveAuth()
-    if (auth?.type === "bearer" && auth.token !== "") {
-      return auth.token
-    }
-    return undefined
-  }
-
   /** The credentials in force: provider-resolved if available, else static config. */
   #effectiveAuth(): AuthOptions | undefined {
     return this.#currentAuth ?? this.#options.auth
   }
 
-  /** Resolves credentials before the first request, so it isn't spent on a rejection. */
+  /**
+   * Resolves credentials before the first request, so it isn't spent on a
+   * rejection. Calls made while they resolve join that resolve and wait for it;
+   * after a failed one, the next call resolves again.
+   */
   async #ensureAuth(operation: string): Promise<void> {
     if (this.#options.authProvider === undefined || this.#currentAuth !== undefined) {
       return
@@ -712,23 +726,15 @@ export class FlightClient implements AsyncDisposable {
     } catch (error) {
       throw new CredentialProviderFailure(error)
     }
+
+    // Nothing changes until the handshake succeeds: requests sent during a
+    // refresh keep the previous session token, and a first handshake that fails
+    // leaves no credentials in force, so the next call resolves them again
+    const sessionToken = auth.type === "basic" ? await this.#requestSessionToken(auth) : undefined
     this.#currentAuth = auth
-
-    // Requests sent while the handshake runs keep the previous session token;
-    // clearing it first would send them with no credentials at all
-    if (auth.type === "basic") {
-      return this.handshake()
-    }
-
-    this.#authToken = undefined
-
-    if (auth.type === "bearer") {
-      this.#authenticated = true
-      return auth.token
-    }
-
-    this.#authenticated = false
-    return undefined
+    this.#authToken = sessionToken
+    this.#authenticated = auth.type !== "none"
+    return sessionToken ?? bearerToken(auth)
   }
 
   /** Whether a failed call is worth retrying with freshly resolved credentials. */

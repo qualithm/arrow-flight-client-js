@@ -599,6 +599,48 @@ describe("FlightSqlClient", () => {
       expect(mockDoPut).not.toHaveBeenCalled()
     })
 
+    it("sends each lazy parameter batch before reading the next", async () => {
+      const events: string[] = []
+      const mockDoPut = vi.fn().mockImplementation(async function* (
+        stream: AsyncIterable<FlightData>
+      ) {
+        for await (const _ of stream) {
+          events.push("send")
+        }
+        yield createMockUpdateResult(6n)
+      })
+      const client = new FlightSqlClient(createMockFlightClient({ doPut: mockDoPut }))
+      const [batch] = tableFromArrays({ id: new Int32Array([1, 2, 3]) }).batches
+      async function* parameters(): AsyncGenerator<RecordBatch> {
+        events.push("read")
+        yield await Promise.resolve(batch)
+        events.push("read")
+        yield batch
+      }
+      const stmt = {
+        handle: new Uint8Array([1]),
+        datasetSchema: new Uint8Array(),
+        parameterSchema: new Uint8Array()
+      }
+
+      expect(await client.executePreparedUpdate(stmt, parameters())).toEqual({ recordCount: 6n })
+      // The first read is for the schema
+      expect(events).toEqual(["read", "send", "send", "read", "send"])
+    })
+
+    it("sends only a descriptor for a lazy source with no batches", async () => {
+      const mockDoPut = vi.fn().mockReturnValue(asyncIterable([createMockUpdateResult(1n)]))
+      const client = new FlightSqlClient(createMockFlightClient({ doPut: mockDoPut }))
+      const stmt = {
+        handle: new Uint8Array([1]),
+        datasetSchema: new Uint8Array(),
+        parameterSchema: new Uint8Array()
+      }
+      expect(await client.executePreparedUpdate(stmt, asyncIterable([]))).toEqual({
+        recordCount: 1n
+      })
+    })
+
     it("handles empty parameters array", async () => {
       const mockUpdateResult = createMockUpdateResult(10n)
       const mockDoPut = vi.fn().mockReturnValue(asyncIterable([mockUpdateResult]))

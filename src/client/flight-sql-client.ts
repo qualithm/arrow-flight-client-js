@@ -6,7 +6,7 @@ import {
   toBinary
 } from "@bufbuild/protobuf"
 import { anyPack, AnySchema, anyUnpack } from "@bufbuild/protobuf/wkt"
-import type { RecordBatch, Table, TypeMap } from "apache-arrow"
+import type { RecordBatch, Schema, Table, TypeMap } from "apache-arrow"
 
 import type { FlightData, FlightInfo } from "../gen/arrow/flight/Flight_pb.js"
 import {
@@ -92,6 +92,48 @@ function unpackMessage<Desc extends DescMessage>(
     throw new FlightDecodeError(`expected a ${schema.typeName} result, got "${typeUrl}"`)
   }
   return message
+}
+
+/**
+ * Reads only the first of `batches`, for its schema.
+ *
+ * @param batches - The batches a caller passed
+ * @returns That schema and an iterable of every batch, or undefined if there are none
+ * @throws {FlightError} When `batches` is an array and one does not match the first
+ */
+async function peekBatches(
+  batches: AsyncIterable<RecordBatch> | Iterable<RecordBatch>
+): Promise<
+  { schema: Schema; all: AsyncIterable<RecordBatch> | Iterable<RecordBatch> } | undefined
+> {
+  if (Array.isArray(batches)) {
+    const array = batches as RecordBatch[]
+    if (array.length === 0) {
+      return undefined
+    }
+    const { schema } = array[0]
+    // Refused here, before the DoPut opens, so the server never sees part of them
+    checkBatchSchemas(array, schema)
+    return { schema, all: array }
+  }
+
+  async function* each(): AsyncGenerator<RecordBatch> {
+    yield* batches
+  }
+  const source = each()
+  const first = await source.next()
+  if (first.done === true) {
+    return undefined
+  }
+  async function* all(): AsyncGenerator<RecordBatch> {
+    try {
+      yield first.value as RecordBatch
+      yield* source
+    } finally {
+      await source.return(undefined)
+    }
+  }
+  return { schema: first.value.schema, all: all() }
 }
 
 /**
@@ -506,7 +548,8 @@ export class FlightSqlClient implements AsyncDisposable {
    * Execute a prepared update statement and return affected row count.
    *
    * @param statement - Prepared statement from prepare()
-   * @param parameters - Optional parameter values as RecordBatches
+   * @param parameters - Optional parameter values as RecordBatches, sent as
+   * they are read
    * @param options - Size cap for each parameter FlightData message
    * @returns Update result with affected row count
    * @throws {FlightError} If a parameter batch's schema differs from the
@@ -529,17 +572,9 @@ export class FlightSqlClient implements AsyncDisposable {
     let dataStream: AsyncGenerator<FlightData>
 
     if (parameters) {
-      // We need a schema to encode - for now we'll collect batches and use first batch's schema
-      const batchArray: RecordBatch[] = []
-      for await (const batch of parameters) {
-        batchArray.push(batch)
-      }
+      const batches = await peekBatches(parameters)
 
-      if (batchArray.length > 0) {
-        const { schema } = batchArray[0]
-        // Refused here, before the DoPut opens, so the server never sees part of them
-        checkBatchSchemas(batchArray, schema)
-
+      if (batches !== undefined) {
         // Wrap encoded data with descriptor
         async function* withDescriptor(
           encoded: AsyncIterable<FlightData>
@@ -558,7 +593,9 @@ export class FlightSqlClient implements AsyncDisposable {
           }
         }
 
-        dataStream = withDescriptor(encodeRecordBatchesToFlightData(batchArray, schema, options))
+        dataStream = withDescriptor(
+          encodeRecordBatchesToFlightData(batches.all, batches.schema, options)
+        )
       } else {
         dataStream = this.#createEmptyStream(cmdBytes)
       }
