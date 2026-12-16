@@ -28,6 +28,7 @@ import {
   CommandPreparedStatementUpdateSchema,
   CommandStatementQuerySchema,
   CommandStatementUpdateSchema,
+  DoPutPreparedStatementResultSchema,
   DoPutUpdateResultSchema
 } from "../gen/arrow/flight/FlightSql_pb.js"
 import { withDescriptor } from "./descriptor.js"
@@ -41,6 +42,7 @@ import {
   type EncodeFlightDataOptions,
   encodeRecordBatchesToFlightData
 } from "./ipc.js"
+import { parameterBinder } from "./parameters.js"
 import type { CallOptions, FlightClientOptions } from "./types.js"
 
 /**
@@ -137,6 +139,39 @@ async function peekBatches(
   return { schema: first.value.schema, all: all() }
 }
 
+/** The encoded command that runs a prepared query, or binds its parameters. */
+function preparedQuery(handle: Uint8Array): Uint8Array {
+  const command = create(CommandPreparedStatementQuerySchema, { preparedStatementHandle: handle })
+  return packMessage(CommandPreparedStatementQuerySchema, command)
+}
+
+/**
+ * Encodes parameter batches under the schema the statement declares for them.
+ *
+ * @returns The FlightData messages, or undefined if there are no batches
+ */
+async function encodeParameters(
+  { parameterSchema }: PreparedStatement,
+  parameters: AsyncIterable<RecordBatch> | Iterable<RecordBatch> | undefined,
+  options: EncodeFlightDataOptions | undefined
+): Promise<AsyncIterable<FlightData> | undefined> {
+  if (parameters === undefined) {
+    return undefined
+  }
+  const bind = parameterBinder(parameterSchema)
+  async function* each(): AsyncGenerator<RecordBatch> {
+    let index = 0
+    for await (const batch of parameters ?? []) {
+      yield bind(batch, index++)
+    }
+  }
+  // An array is converted whole, so a bad batch is refused before any is sent
+  const batches = await peekBatches(
+    Array.isArray(parameters) ? (parameters as RecordBatch[]).map(bind) : each()
+  )
+  return batches && encodeRecordBatchesToFlightData(batches.all, batches.schema, options)
+}
+
 /**
  * The schema a FlightInfo carries, if it carries one this client can decode.
  * One it can't is no reason to refuse rows that do decode, so it counts as none.
@@ -195,7 +230,8 @@ export type UpdateResult = {
  */
 export type PreparedStatement = {
   /**
-   * Opaque handle for the prepared statement on the server.
+   * Opaque handle for the prepared statement on the server. Binding query
+   * parameters replaces it when the server answers with a new one.
    */
   handle: Uint8Array
 
@@ -242,7 +278,7 @@ export type Transaction = {
  *
  * // Use prepared statements
  * const stmt = await client.prepare("SELECT * FROM users WHERE id = ?")
- * // ... bind parameters and execute ...
+ * const rows = await client.executePrepared(stmt, tableFromArrays({ id: [42] }).batches)
  * await client.closePreparedStatement(stmt)
  *
  * client.close()
@@ -440,7 +476,7 @@ export class FlightSqlClient implements AsyncDisposable {
    * @example
    * ```ts
    * const stmt = await client.prepare("SELECT * FROM users WHERE id = ?")
-   * // Use executePrepared() to execute with parameters
+   * const rows = await client.executePrepared(stmt, tableFromArrays({ id: [42] }).batches)
    * await client.closePreparedStatement(stmt)
    * ```
    */
@@ -475,23 +511,52 @@ export class FlightSqlClient implements AsyncDisposable {
   /**
    * Execute a prepared query statement and return results as a Table.
    *
-   * @param statement - Prepared statement from prepare()
+   * @param statement - Prepared statement from prepare(). Its handle is
+   * replaced if the server answers the parameters with a new one. The protocol
+   * lets that retire the old handle, so give queries that run at the same time
+   * a statement each
+   * @param parameters - Parameter values as RecordBatches, one column for each
+   * placeholder, in order. Column names don't matter, and numbers and
+   * dictionary-encoded strings are converted to the types the server declares.
+   * Without any, the statement runs with the parameters last bound to it
+   * @param options - Size cap for each parameter FlightData message
    * @returns Arrow Table containing query results
+   * @throws {FlightError} If a batch does not have one column for each
+   * parameter, or a number does not fit its parameter's integer type
+   *
+   * @example
+   * ```ts
+   * import { tableFromArrays } from "apache-arrow"
+   *
+   * const stmt = await client.prepare("SELECT * FROM users WHERE id = ?")
+   * const table = await client.executePrepared(stmt, tableFromArrays({ id: [42] }).batches)
+   * ```
    */
   async executePrepared<T extends TypeMap = TypeMap>(
-    statement: PreparedStatement
+    statement: PreparedStatement,
+    parameters?: AsyncIterable<RecordBatch> | Iterable<RecordBatch>,
+    options?: EncodeFlightDataOptions
   ): Promise<Table<T>> {
-    return this.#readTable<T>(await this.#getPreparedInfo(statement))
+    const handle = await this.#bindParameters(statement, parameters, options)
+    return this.#readTable<T>(await this.#getPreparedInfo(handle))
   }
 
   /**
    * Execute a prepared query statement and return results as a stream.
    *
    * @param statement - Prepared statement from prepare()
+   * @param parameters - Parameter values, as for `executePrepared`
+   * @param options - Size cap for each parameter FlightData message
    * @yields FlightData messages
+   * @throws {FlightError} As `executePrepared` does
    */
-  async *executePreparedStream(statement: PreparedStatement): AsyncGenerator<FlightData> {
-    yield* this.#readEndpoints(await this.#getPreparedInfo(statement))
+  async *executePreparedStream(
+    statement: PreparedStatement,
+    parameters?: AsyncIterable<RecordBatch> | Iterable<RecordBatch>,
+    options?: EncodeFlightDataOptions
+  ): AsyncGenerator<FlightData> {
+    const handle = await this.#bindParameters(statement, parameters, options)
+    yield* this.#readEndpoints(await this.#getPreparedInfo(handle))
   }
 
   /**
@@ -499,12 +564,13 @@ export class FlightSqlClient implements AsyncDisposable {
    *
    * @param statement - Prepared statement from prepare()
    * @param parameters - Optional parameter values as RecordBatches, sent as
-   * they are read
+   * they are read and converted as for `executePrepared`
    * @param options - Size cap for each parameter FlightData message
    * @returns Update result with affected row count
-   * @throws {FlightError} If a parameter batch's schema differs from the
-   * first one's, `maxFlightDataBytes` is not a positive integer, or one
-   * parameter row alone encodes to a message over it
+   * @throws {FlightError} If a batch does not have one column for each
+   * parameter, a number does not fit its parameter's integer type, a batch's
+   * schema differs from the first one's, `maxFlightDataBytes` is not a positive
+   * integer, or one parameter row alone encodes to a message over it
    */
   async executePreparedUpdate(
     statement: PreparedStatement,
@@ -517,12 +583,8 @@ export class FlightSqlClient implements AsyncDisposable {
 
     const cmdBytes = packMessage(CommandPreparedStatementUpdateSchema, command)
 
-    const batches = parameters === undefined ? undefined : await peekBatches(parameters)
-    const encoded =
-      batches === undefined
-        ? []
-        : encodeRecordBatchesToFlightData(batches.all, batches.schema, options)
-    return this.#putUpdate(withDescriptor(encoded, { type: "cmd", cmd: cmdBytes }))
+    const encoded = await encodeParameters(statement, parameters, options)
+    return this.#putUpdate(withDescriptor(encoded ?? [], { type: "cmd", cmd: cmdBytes }))
   }
 
   /**
@@ -744,13 +806,40 @@ export class FlightSqlClient implements AsyncDisposable {
     return this.#readTable<T>(await this.#flight.getFlightInfo({ type: "cmd", cmd: cmdBytes }))
   }
 
+  /**
+   * Binds a prepared query's parameters, if there are any.
+   *
+   * @returns The handle to run the query with. The statement keeps it too, but
+   * another execution may have replaced that one by the time this query runs
+   */
+  async #bindParameters(
+    statement: PreparedStatement,
+    parameters: AsyncIterable<RecordBatch> | Iterable<RecordBatch> | undefined,
+    options: EncodeFlightDataOptions | undefined
+  ): Promise<Uint8Array> {
+    let { handle } = statement
+    const encoded = await encodeParameters(statement, parameters, options)
+    if (encoded === undefined) {
+      return handle
+    }
+    const cmd = preparedQuery(handle)
+    for await (const { appMetadata } of this.#flight.doPut(
+      withDescriptor(encoded, { type: "cmd", cmd })
+    )) {
+      // Servers that predate the result, or keep the handle, send none
+      const { preparedStatementHandle } = fromBinary(
+        DoPutPreparedStatementResultSchema,
+        appMetadata
+      )
+      handle = preparedStatementHandle ?? handle
+    }
+    statement.handle = handle
+    return handle
+  }
+
   /** Gets the FlightInfo of a prepared query. */
-  async #getPreparedInfo(statement: PreparedStatement): Promise<FlightInfo> {
-    const command = create(CommandPreparedStatementQuerySchema, {
-      preparedStatementHandle: statement.handle
-    })
-    const cmdBytes = packMessage(CommandPreparedStatementQuerySchema, command)
-    return this.#flight.getFlightInfo({ type: "cmd", cmd: cmdBytes })
+  async #getPreparedInfo(handle: Uint8Array): Promise<FlightInfo> {
+    return this.#flight.getFlightInfo({ type: "cmd", cmd: preparedQuery(handle) })
   }
 
   /** Reads every endpoint of a FlightInfo, one after another. */
