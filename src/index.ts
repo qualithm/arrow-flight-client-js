@@ -57,6 +57,7 @@ export type {
   CallOptions,
   Compression,
   DecodedFlightData,
+  DecodeFlightDataOptions,
   EncodeFlightDataOptions,
   ExecuteQueryOptions,
   ExecuteUpdateOptions,

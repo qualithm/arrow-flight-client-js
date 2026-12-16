@@ -25,7 +25,7 @@ export {
 } from "./errors.js"
 
 // IPC utilities
-export type { DecodedFlightData, EncodeFlightDataOptions } from "./ipc.js"
+export type { DecodedFlightData, DecodeFlightDataOptions, EncodeFlightDataOptions } from "./ipc.js"
 export {
   createFlightDataFromIpc,
   decodeFlightDataStream,
