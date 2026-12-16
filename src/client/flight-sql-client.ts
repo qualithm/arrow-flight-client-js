@@ -204,6 +204,19 @@ export type ExecuteQueryOptions = {
 }
 
 /**
+ * Options every catalog read takes.
+ */
+export type CatalogReadOptions = {
+  /**
+   * Cancels this read alone, including a result transfer already under way,
+   * when aborted. The read rejects with a `FlightCancelledError`. Pass
+   * `AbortSignal.timeout(ms)` to bound the whole read, since only its
+   * `GetFlightInfo` call has a default deadline.
+   */
+  signal?: AbortSignal
+}
+
+/**
  * Options for executing a SQL update (INSERT, UPDATE, DELETE).
  */
 export type ExecuteUpdateOptions = {
@@ -673,6 +686,7 @@ export class FlightSqlClient implements AsyncDisposable {
   /**
    * Get the list of catalogs in the database.
    *
+   * @param options - A signal to cancel the read
    * @returns Arrow Table with catalog_name column
    *
    * @example
@@ -683,16 +697,16 @@ export class FlightSqlClient implements AsyncDisposable {
    * }
    * ```
    */
-  async getCatalogs<T extends TypeMap = TypeMap>(): Promise<Table<T>> {
+  async getCatalogs<T extends TypeMap = TypeMap>(options?: CatalogReadOptions): Promise<Table<T>> {
     const command = create(CommandGetCatalogsSchema, {})
     const cmdBytes = packMessage(CommandGetCatalogsSchema, command)
-    return this.#executeMetadataQuery<T>(cmdBytes)
+    return this.#executeMetadataQuery<T>(cmdBytes, options)
   }
 
   /**
    * Get the list of database schemas.
    *
-   * @param options - Filter options
+   * @param options - Filter options, and a signal to cancel the read
    * @returns Arrow Table with catalog_name and db_schema_name columns
    *
    * @example
@@ -700,24 +714,26 @@ export class FlightSqlClient implements AsyncDisposable {
    * const schemas = await client.getDbSchemas({ catalog: "my_catalog" })
    * ```
    */
-  async getDbSchemas<T extends TypeMap = TypeMap>(options?: {
-    /** Filter by catalog name */
-    catalog?: string
-    /** Filter pattern for schema names (supports % and _ wildcards) */
-    dbSchemaFilterPattern?: string
-  }): Promise<Table<T>> {
+  async getDbSchemas<T extends TypeMap = TypeMap>(
+    options?: CatalogReadOptions & {
+      /** Filter by catalog name */
+      catalog?: string
+      /** Filter pattern for schema names (supports % and _ wildcards) */
+      dbSchemaFilterPattern?: string
+    }
+  ): Promise<Table<T>> {
     const command = create(CommandGetDbSchemasSchema, {
       catalog: options?.catalog,
       dbSchemaFilterPattern: options?.dbSchemaFilterPattern
     })
     const cmdBytes = packMessage(CommandGetDbSchemasSchema, command)
-    return this.#executeMetadataQuery<T>(cmdBytes)
+    return this.#executeMetadataQuery<T>(cmdBytes, options)
   }
 
   /**
    * Get the list of tables.
    *
-   * @param options - Filter options
+   * @param options - Filter options, and a signal to cancel the read
    * @returns Arrow Table with catalog_name, db_schema_name, table_name, table_type columns
    *
    * @example
@@ -725,18 +741,20 @@ export class FlightSqlClient implements AsyncDisposable {
    * const tables = await client.getTables({ tableTypes: ["TABLE", "VIEW"] })
    * ```
    */
-  async getTables<T extends TypeMap = TypeMap>(options?: {
-    /** Filter by catalog name */
-    catalog?: string
-    /** Filter pattern for schema names (supports % and _ wildcards) */
-    dbSchemaFilterPattern?: string
-    /** Filter pattern for table names (supports % and _ wildcards) */
-    tableNameFilterPattern?: string
-    /** Filter by table types (e.g., "TABLE", "VIEW") */
-    tableTypes?: string[]
-    /** Include table schema in results */
-    includeSchema?: boolean
-  }): Promise<Table<T>> {
+  async getTables<T extends TypeMap = TypeMap>(
+    options?: CatalogReadOptions & {
+      /** Filter by catalog name */
+      catalog?: string
+      /** Filter pattern for schema names (supports % and _ wildcards) */
+      dbSchemaFilterPattern?: string
+      /** Filter pattern for table names (supports % and _ wildcards) */
+      tableNameFilterPattern?: string
+      /** Filter by table types (e.g., "TABLE", "VIEW") */
+      tableTypes?: string[]
+      /** Include table schema in results */
+      includeSchema?: boolean
+    }
+  ): Promise<Table<T>> {
     const command = create(CommandGetTablesSchema, {
       catalog: options?.catalog,
       dbSchemaFilterPattern: options?.dbSchemaFilterPattern,
@@ -745,12 +763,13 @@ export class FlightSqlClient implements AsyncDisposable {
       includeSchema: options?.includeSchema ?? false
     })
     const cmdBytes = packMessage(CommandGetTablesSchema, command)
-    return this.#executeMetadataQuery<T>(cmdBytes)
+    return this.#executeMetadataQuery<T>(cmdBytes, options)
   }
 
   /**
    * Get the list of table types supported by the server.
    *
+   * @param options - A signal to cancel the read
    * @returns Arrow Table with table_type column
    *
    * @example
@@ -759,17 +778,19 @@ export class FlightSqlClient implements AsyncDisposable {
    * // Common types: TABLE, VIEW, SYSTEM TABLE
    * ```
    */
-  async getTableTypes<T extends TypeMap = TypeMap>(): Promise<Table<T>> {
+  async getTableTypes<T extends TypeMap = TypeMap>(
+    options?: CatalogReadOptions
+  ): Promise<Table<T>> {
     const command = create(CommandGetTableTypesSchema, {})
     const cmdBytes = packMessage(CommandGetTableTypesSchema, command)
-    return this.#executeMetadataQuery<T>(cmdBytes)
+    return this.#executeMetadataQuery<T>(cmdBytes, options)
   }
 
   /**
    * Get the primary keys for a table.
    *
    * @param table - Table name (required)
-   * @param options - Additional filter options
+   * @param options - Additional filter options, and a signal to cancel the read
    * @returns Arrow Table with catalog_name, db_schema_name, table_name, column_name, key_name, key_sequence columns
    *
    * @example
@@ -779,7 +800,7 @@ export class FlightSqlClient implements AsyncDisposable {
    */
   async getPrimaryKeys<T extends TypeMap = TypeMap>(
     table: string,
-    options?: {
+    options?: CatalogReadOptions & {
       /** Catalog containing the table */
       catalog?: string
       /** Schema containing the table */
@@ -792,7 +813,7 @@ export class FlightSqlClient implements AsyncDisposable {
       dbSchema: options?.dbSchema
     })
     const cmdBytes = packMessage(CommandGetPrimaryKeysSchema, command)
-    return this.#executeMetadataQuery<T>(cmdBytes)
+    return this.#executeMetadataQuery<T>(cmdBytes, options)
   }
 
   // ── Private Helpers ─────────────────────────────────────────────────
@@ -801,9 +822,12 @@ export class FlightSqlClient implements AsyncDisposable {
    * Execute a metadata query and return the results as a Table.
    */
   async #executeMetadataQuery<T extends TypeMap = TypeMap>(
-    cmdBytes: Uint8Array
+    cmdBytes: Uint8Array,
+    options: CatalogReadOptions | undefined
   ): Promise<Table<T>> {
-    return this.#readTable<T>(await this.#flight.getFlightInfo({ type: "cmd", cmd: cmdBytes }))
+    const call = { signal: options?.signal }
+    const flightInfo = await this.#flight.getFlightInfo({ type: "cmd", cmd: cmdBytes }, call)
+    return this.#readTable<T>(flightInfo, call)
   }
 
   /**

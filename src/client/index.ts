@@ -3,6 +3,7 @@ export { createFlightClient } from "./create-flight-client.js"
 export { createFlightSqlClient } from "./create-flight-sql-client.js"
 export { FlightClient } from "./flight-client.js"
 export type {
+  CatalogReadOptions,
   ExecuteQueryOptions,
   ExecuteUpdateOptions,
   PreparedStatement,

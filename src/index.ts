@@ -59,6 +59,7 @@ export type {
   AuthProvider,
   BasicAuthCredentials,
   CallOptions,
+  CatalogReadOptions,
   Compression,
   DecodedFlightData,
   DecodeFlightDataOptions,
