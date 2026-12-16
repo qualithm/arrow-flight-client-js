@@ -279,6 +279,33 @@ it below the server's gRPC message limit with
 `encodeTableToFlightData(table, { maxFlightDataBytes })` or the third argument of
 `executePreparedUpdate`.
 
+### Arrow Values as JavaScript Rows
+
+A query returns an apache-arrow `Table`, whose own getters drop a decimal's scale and turn
+microsecond and nanosecond timestamps into fractional milliseconds. `toJsonRows` converts a table to
+plain objects without losing a digit.
+
+```ts
+import { toJsonRows } from "@qualithm/arrow-flight-client"
+
+const table = await client.query("SELECT id, price, created_at FROM orders")
+const rows = toJsonRows(table)
+// [{ id: 1, price: "1.50", created_at: "2026-11-21T00:00:00.123456Z" }]
+```
+
+| Arrow type                    | JavaScript value                                                                  |
+| ----------------------------- | --------------------------------------------------------------------------------- |
+| Decimal                       | String with the scale applied: `"1.50"`                                           |
+| Timestamp, with a time zone   | ISO 8601 string at the unit's full precision, in UTC: `"…00.123456Z"`             |
+| Timestamp, without one        | The same, with no `Z`: a wall-clock time                                          |
+| Int64, Uint64, Duration, Time | `number`, or a decimal string beyond ±(2^53 − 1)                                  |
+| List, FixedSizeList, Struct   | Array or object, with these rules applied inside                                  |
+| Dictionary                    | The value it stands for                                                           |
+| Anything else                 | The value apache-arrow gives: a string, number, boolean, `Uint8Array` or `MapRow` |
+
+Pass `{ int64: "bigint" }` to get every 64-bit integer as a `bigint`, and `{ timestamp: "epoch" }`
+to get a timestamp as the integer count of its own unit since 1970-01-01.
+
 ### Error Handling
 
 ```ts
