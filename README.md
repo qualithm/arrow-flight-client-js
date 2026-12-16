@@ -118,10 +118,13 @@ const client = createFlightClient({
 ```
 
 The client performs the Flight Handshake RPC before its first call and sends the session token it
-returns. When the server rejects that session as `UNAUTHENTICATED`, because it expired or the server
-restarted, the client handshakes again and retries the call once, as described under
-[Rotating Credentials](#rotating-credentials). Call `client.authenticate()` only to check the
-credentials early.
+returns. The handshake carries the credentials in an `authorization: Basic` header and as a
+`BasicAuth` payload, and takes the token from the response's `authorization: Bearer` header or else
+its payload, so it works with servers of either style. A new bearer token in any later response
+header replaces the session token. When the server rejects that session as `UNAUTHENTICATED`,
+because it expired or the server restarted, the client handshakes again and retries the call once,
+as described under [Rotating Credentials](#rotating-credentials). Call `client.authenticate()` only
+to check the credentials early.
 
 #### Rotating Credentials
 

@@ -1,4 +1,4 @@
-import { create } from "@bufbuild/protobuf"
+import { create, fromBinary } from "@bufbuild/protobuf"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import {
@@ -12,7 +12,11 @@ import {
   FlightTimeoutError
 } from "../../../client/errors.js"
 import type { Compression } from "../../../client/index.js"
-import { type FlightData, FlightDescriptorSchema } from "../../../gen/arrow/flight/Flight_pb.js"
+import {
+  BasicAuthSchema,
+  type FlightData,
+  FlightDescriptorSchema
+} from "../../../gen/arrow/flight/Flight_pb.js"
 
 // Create mock implementations
 const mockGetFlightInfo = vi.fn()
@@ -915,6 +919,111 @@ describe("FlightClient", () => {
       expect(mockHandshake).toHaveBeenCalled()
     })
 
+    describe("with basic credentials", () => {
+      type Call = { headers: Record<string, string>; onHeader: (headers: Headers) => void }
+      const auth = {
+        type: "basic" as const,
+        credentials: { username: "user", password: "pässword" }
+      }
+      const path = { type: "path" as const, path: ["test"] }
+
+      /** A server that answers a handshake with a header token, a payload token, or both. */
+      function answer({ header, payload }: { header?: string; payload?: string }): void {
+        mockHandshake.mockImplementation(async function* (_requests: unknown, call: Call) {
+          call.onHeader(new Headers(header === undefined ? {} : { authorization: header }))
+          await Promise.resolve()
+          if (payload !== undefined) {
+            yield { protocolVersion: 0n, payload: new TextEncoder().encode(payload) }
+          }
+        })
+      }
+
+      const tokenSent = (call: number): string | undefined =>
+        (mockGetFlightInfo.mock.calls[call][1] as Call).headers.Authorization
+
+      it("sends them in a Basic header and in the payload", async () => {
+        answer({ payload: "t" })
+        await new FlightClient({ url: "http://localhost:8815", auth }).handshake()
+
+        const [requests, call] = mockHandshake.mock.calls[0] as [
+          AsyncIterable<{ payload: Uint8Array }>,
+          Call
+        ]
+        expect(call.headers.Authorization).toBe(
+          `Basic ${Buffer.from("user:pässword", "utf8").toString("base64")}`
+        )
+        for await (const { payload } of requests) {
+          expect(fromBinary(BasicAuthSchema, payload)).toMatchObject(auth.credentials)
+        }
+      })
+
+      it.each([
+        ["only in the header", { header: "Bearer from-header" }, "from-header"],
+        [
+          "in both, the header winning",
+          { header: "bearer from-header", payload: "placeholder" },
+          "from-header"
+        ],
+        ["only in the payload", { payload: "from-payload" }, "from-payload"],
+        [
+          "in the payload beside a header of another scheme",
+          { header: "Negotiate x", payload: "from-payload" },
+          "from-payload"
+        ]
+      ])("uses a token that comes %s", async (_where, response, expected) => {
+        answer(response)
+        mockGetFlightInfo.mockResolvedValue({})
+        const client = new FlightClient({ url: "http://localhost:8815", auth })
+        await client.getFlightInfo(path)
+        expect(tokenSent(0)).toBe(`Bearer ${expected}`)
+      })
+
+      it("adopts a token rotated in a later response's header", async () => {
+        answer({ payload: "first" })
+        mockGetFlightInfo.mockImplementation(async (_descriptor: unknown, call: Call) => {
+          call.onHeader(new Headers({ authorization: "Bearer second" }))
+          return Promise.resolve({})
+        })
+        const client = new FlightClient({ url: "http://localhost:8815", auth })
+        await client.getFlightInfo(path)
+        await client.getFlightInfo(path)
+        expect([tokenSent(0), tokenSent(1)]).toEqual(["Bearer first", "Bearer second"])
+      })
+
+      it("ignores a rotated token on a response older than a refresh", async () => {
+        answer({ payload: "first" })
+        mockGetFlightInfo.mockResolvedValue({})
+        const client = new FlightClient({ url: "http://localhost:8815", auth })
+        await client.getFlightInfo(path)
+        const { onHeader } = mockGetFlightInfo.mock.calls[0][1] as Call
+
+        answer({ payload: "refreshed" })
+        await client.authenticate()
+        onHeader(new Headers({ authorization: "Bearer late" }))
+
+        await client.getFlightInfo(path)
+        expect(tokenSent(1)).toBe("Bearer refreshed")
+      })
+    })
+
+    it("keeps the caller's own header when a server volunteers a token", async () => {
+      mockGetFlightInfo.mockImplementation(
+        async (_descriptor: unknown, call: { onHeader: (headers: Headers) => void }) => {
+          call.onHeader(new Headers({ authorization: "Bearer unasked" }))
+          return Promise.resolve({})
+        }
+      )
+      const client = new FlightClient({
+        url: "http://localhost:8815",
+        headers: { authorization: "Custom scheme" }
+      })
+      await client.getFlightInfo({ type: "path", path: ["a"] })
+      await client.getFlightInfo({ type: "path", path: ["b"] })
+      expect(mockGetFlightInfo.mock.calls[1][1]).toMatchObject({
+        headers: { authorization: "Custom scheme" }
+      })
+    })
+
     it("performs handshake with custom payload", async () => {
       const tokenBytes = new TextEncoder().encode("custom-token")
       mockHandshake.mockReturnValue(asyncIterable([{ protocolVersion: 0n, payload: tokenBytes }]))
@@ -1814,7 +1923,7 @@ describe("FlightClient", () => {
       const refreshHeaders = (
         mockHandshake.mock.calls[1]?.[1] as { headers: Record<string, string> }
       ).headers
-      expect(refreshHeaders.Authorization).toBeUndefined()
+      expect(refreshHeaders.Authorization).toMatch(/^Basic /)
     })
 
     describe("while the first handshake has not succeeded", () => {
