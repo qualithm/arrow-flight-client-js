@@ -1,6 +1,7 @@
 import type * as http2 from "node:http2"
 
-import { create, toBinary } from "@bufbuild/protobuf"
+import { create, fromBinary, toBinary } from "@bufbuild/protobuf"
+import { timestampDate } from "@bufbuild/protobuf/wkt"
 import { type Client, Code, ConnectError, createClient } from "@connectrpc/connect"
 import { createGrpcTransport } from "@connectrpc/connect-node"
 
@@ -9,11 +10,13 @@ import {
   BasicAuthSchema,
   type FlightData,
   type FlightEndpoint,
+  FlightEndpointSchema,
   type FlightInfo,
   FlightService,
   type HandshakeResponse,
   type PollInfo,
   type PutResult,
+  RenewFlightEndpointRequestSchema,
   type Result,
   type SchemaResult
 } from "../gen/arrow/flight/Flight_pb.js"
@@ -49,6 +52,12 @@ import {
 /** Matches connect's local read, decompressed read or write limit error, capturing the limit. */
 const MESSAGE_LIMIT_PATTERN =
   /larger than configured (readMaxBytes|writeMaxBytes) \d+( after decompression)?$/
+
+/** The action that extends an endpoint's expiration time. */
+const RENEW_ACTION = "RenewFlightEndpoint"
+
+/** How long before an endpoint expires to renew it, so its fetch doesn't start too late. */
+const RENEW_MARGIN_MS = 5_000
 
 /**
  * Checks a message size limit is one the transport can apply.
@@ -263,6 +272,8 @@ export class FlightClient implements AsyncDisposable {
   readonly #sessionManager: ClientSessionManager
   /** Aborted by `close()`; every call's signal derives from it. */
   readonly #lifetime = new AbortController()
+  /** Whether the server renews endpoints, once asked. */
+  #renews: boolean | undefined
   #authenticated = false
   #authToken: string | undefined
   /** Resolves credentials: `authProvider`, or static basic auth, which needs a handshake too. */
@@ -673,13 +684,18 @@ export class FlightClient implements AsyncDisposable {
    * endpoint names several locations, the next is tried when one fails before
    * it has sent any data.
    *
+   * An endpoint past its `expirationTime`, or within a few seconds of it, is
+   * first renewed with the `RenewFlightEndpoint` action where this client's
+   * server lists it.
+   *
    * @param endpoint - An endpoint from `FlightInfo.endpoint`. One with no
    * ticket yields nothing
    * @param options - Per-call signal and deadline; no deadline by default
    * @yields FlightData messages
    * @throws {FlightError} If none of the locations is one the client supports:
    * `grpc`, `grpc+tcp` or `grpc+tls`, and only `grpc+tls` when this client's own
-   * connection is encrypted
+   * connection is encrypted. Also if the endpoint has expired and the server
+   * doesn't renew it
    *
    * @example
    * ```ts
@@ -693,8 +709,14 @@ export class FlightClient implements AsyncDisposable {
    */
   async *fetchEndpoint(endpoint: FlightEndpoint, options?: CallOptions): AsyncIterable<FlightData> {
     this.#assertOpen()
-    const urls = endpointUrls(endpoint, this.url)
-    const { ticket } = endpoint
+    // Checked before renewal too, so an unsupported location rejects without a call
+    endpointUrls(endpoint, this.url)
+    if (endpoint.ticket === undefined) {
+      return
+    }
+    const current = await this.#renewExpiring(endpoint, options)
+    const urls = endpointUrls(current, this.url)
+    const { ticket } = current
     if (ticket === undefined) {
       return
     }
@@ -713,6 +735,61 @@ export class FlightClient implements AsyncDisposable {
         }
       }
     }
+  }
+
+  /**
+   * Renews an endpoint that has expired or is about to.
+   *
+   * @returns The renewed endpoint, or the one given when it has time left
+   * @throws {FlightError} If it has expired and the server doesn't renew it
+   */
+  async #renewExpiring(
+    endpoint: FlightEndpoint,
+    options: CallOptions | undefined
+  ): Promise<FlightEndpoint> {
+    if (endpoint.expirationTime === undefined) {
+      return endpoint
+    }
+    const expires = timestampDate(endpoint.expirationTime)
+    if (expires.getTime() - Date.now() > RENEW_MARGIN_MS) {
+      return endpoint
+    }
+    // Both calls are short, so they take a unary call's default deadline
+    const call = { ...options, timeoutMs: options?.timeoutMs ?? this.#options.timeoutMs }
+    let cause: unknown
+    try {
+      if (await this.#offersRenewal(call)) {
+        const request = create(RenewFlightEndpointRequestSchema, { endpoint })
+        const body = toBinary(RenewFlightEndpointRequestSchema, request)
+        for await (const result of this.doAction({ type: RENEW_ACTION, body }, call)) {
+          return fromBinary(FlightEndpointSchema, result.body)
+        }
+      }
+    } catch (error) {
+      if (FlightCancelledError.isError(error) || FlightTimeoutError.isError(error)) {
+        throw error
+      }
+      cause = error
+    }
+    if (expires.getTime() > Date.now()) {
+      return endpoint
+    }
+    throw new FlightError(
+      `endpoint expired at ${expires.toISOString()} and the server did not renew it`,
+      cause
+    )
+  }
+
+  /** Whether the server lists the renewal action. Asked once, when an endpoint first needs it. */
+  async #offersRenewal(call: CallOptions): Promise<boolean> {
+    if (this.#renews === undefined) {
+      let renews = false
+      for await (const { type } of this.listActions(call)) {
+        renews ||= type === RENEW_ACTION
+      }
+      this.#renews = renews
+    }
+    return this.#renews
   }
 
   /** The client for a server: this one for its own URL, else one that shares its options. */

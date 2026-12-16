@@ -240,9 +240,9 @@ const table = await sqlClient.query("SELECT * FROM users", {
 Leaving a stream's loop early, by `break`, `return` or a throw, cancels its call on the server.
 
 A query bounded by a signal, `AbortSignal.timeout()` included, rejects with a
-`FlightCancelledError`, not a `FlightTimeoutError`. `query`, `queryBatches`, `queryStream` and
-`getQueryInfo` take a `signal`; prepared statements and metadata queries use only the client's
-`timeoutMs` and the keepalive.
+`FlightCancelledError`, not a `FlightTimeoutError`. `query`, `queryBatches`, `queryStream`,
+`getQueryInfo` and every catalog read, such as `getTables`, take a `signal`; prepared statements use
+only the client's `timeoutMs` and the keepalive.
 
 A server can limit how many calls one connection carries at once. Calls over its limit wait, in
 order, until another finishes; a stream counts until it ends or you leave it. A call the server
@@ -292,6 +292,11 @@ The client sends its authentication, headers and TLS options to every server the
 so connect only to servers you trust to name others. It supports `grpc`, `grpc+tcp` and `grpc+tls`
 locations, and refuses an unencrypted one when its own connection is encrypted. An endpoint with
 only other locations, such as a presigned `https` URL, rejects with a `FlightError`.
+
+Endpoints are read one after another in the order the server lists them, whether or not it sets
+`FlightInfo.ordered`. One that has reached its `expirationTime`, or will within a few seconds, is
+renewed first if the server offers `RenewFlightEndpoint`. Without it, an expired endpoint rejects
+with a `FlightError` that says when it expired.
 
 ### Arrow IPC Utilities
 
