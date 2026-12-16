@@ -139,6 +139,18 @@ function isRefusedStream(error: unknown): boolean {
   )
 }
 
+/**
+ * Whether the client itself dropped the connection under the call, as it does
+ * when a keepalive ping times out. Bun 1.3 loses the reason the connection was
+ * dropped for and fails the call with this internal error instead.
+ */
+function isDroppedConnection({ code, cause }: ConnectError): boolean {
+  return (
+    code === Code.Internal &&
+    causeChain(cause).some(({ message }) => message.includes("error code NGHTTP2_CANCEL"))
+  )
+}
+
 /** Runs a unary call, sending it once more if the server refuses its stream. */
 async function resendRefused<T>(call: () => Promise<T>): Promise<T> {
   try {
@@ -1037,7 +1049,8 @@ export class FlightClient implements AsyncDisposable {
     if (
       code === Code.Unavailable ||
       (code === Code.Aborted && isConnectionLoss(error)) ||
-      isRefusedStream(error)
+      isRefusedStream(error) ||
+      isDroppedConnection(error)
     ) {
       return new FlightConnectionError(message, this.#options.url, error)
     }
