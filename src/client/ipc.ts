@@ -371,7 +371,7 @@ function createIpcMessage(
 
   // Arrow IPC stream format:
   // - 4 bytes: continuation marker (0xFFFFFFFF)
-  // - 4 bytes: metadata size (little-endian)
+  // - 4 bytes: metadata size, padding included (little-endian)
   // - N bytes: metadata (dataHeader, padded to 8-byte boundary)
   // - M bytes: body (dataBody)
 
@@ -392,8 +392,8 @@ function createIpcMessage(
   view.setUint32(offset, continuationMarker, true)
   offset += 4
 
-  // Write metadata size (original size, not padded)
-  view.setInt32(offset, dataHeader.length, true)
+  // Readers take the body from right after this many bytes, so it counts the padding
+  view.setInt32(offset, metadataPaddedLength, true)
   offset += 4
 
   // Write metadata (header)

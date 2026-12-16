@@ -222,6 +222,55 @@ describe("IPC encoding/decoding utilities", () => {
     })
   })
 
+  describe("a data header that is not 8-byte aligned", () => {
+    async function encode(): Promise<FlightData[]> {
+      const messages: FlightData[] = []
+      for await (const data of encodeTableToFlightData(createTestTable())) {
+        messages.push(data)
+      }
+      return messages
+    }
+
+    // Trailing zeros leave the flatbuffer valid, as a 4-byte-aligned builder would
+    function unalign(data: FlightData): FlightData {
+      const dataHeader = new Uint8Array(data.dataHeader.length + 4)
+      dataHeader.set(data.dataHeader)
+      expect(dataHeader.length % 8).toBe(4)
+      return { ...data, dataHeader }
+    }
+
+    const rows = createTestTable().toArray().map(String)
+
+    it("decodes a record batch to its original rows", async () => {
+      const [schema, batch] = await encode()
+      const table = await decodeFlightDataToTable(asyncIterable([schema, unalign(batch)]))
+      expect(table.toArray().map(String)).toEqual(rows)
+    })
+
+    it("decodes a schema followed by an aligned record batch", async () => {
+      const [schema, batch] = await encode()
+      const table = await decodeFlightDataToTable(asyncIterable([unalign(schema), batch]))
+      expect(table.toArray().map(String)).toEqual(rows)
+    })
+
+    it.each([0, 4])("round-trips an ipc message with %i extra metadata bytes", async (extra) => {
+      const [schema, batch] = await encode()
+      const metadataSize = batch.dataHeader.length + extra
+      const bodyStart = 8 + Math.ceil(metadataSize / 8) * 8
+      const ipcBytes = new Uint8Array(bodyStart + batch.dataBody.length)
+      const view = new DataView(ipcBytes.buffer)
+      view.setUint32(0, 0xffffffff, true)
+      view.setInt32(4, metadataSize, true)
+      ipcBytes.set(batch.dataHeader, 8)
+      ipcBytes.set(batch.dataBody, bodyStart)
+
+      const table = await decodeFlightDataToTable(
+        asyncIterable([schema, createFlightDataFromIpc(ipcBytes)])
+      )
+      expect(table.toArray().map(String)).toEqual(rows)
+    })
+  })
+
   describe("getSchemaFromFlightData", () => {
     it("returns undefined for empty stream", async () => {
       const schema = await getSchemaFromFlightData(asyncIterable([]))
