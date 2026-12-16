@@ -60,9 +60,10 @@ export type DecodedFlightData =
  */
 export type DecodeFlightDataOptions = {
   /**
-   * Check the offsets of every string, binary, list and map column, so corrupt
-   * ones fail with a `FlightDecodeError` instead of decoding into wrong values.
-   * It reads each offset once per batch. Turn it off only for a server you
+   * Check the offsets of every string, binary, list and map column and the
+   * indices of every dictionary column, so corrupt ones fail with a
+   * `FlightDecodeError` instead of decoding into wrong values. It reads each
+   * offset and index once per batch. Turn it off only for a server you
    * trust, when that cost matters.
    * @default true
    */

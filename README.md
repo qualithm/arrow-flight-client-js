@@ -243,6 +243,10 @@ A query bounded by a signal, `AbortSignal.timeout()` included, rejects with a
 `getQueryInfo` take a `signal`; prepared statements and metadata queries use only the client's
 `timeoutMs` and the keepalive.
 
+A server can limit how many calls one connection carries at once. Calls over its limit wait, in
+order, until another finishes; a stream counts until it ends or you leave it. A call the server
+still refuses to start is sent once more, then rejects with a `FlightConnectionError`.
+
 While calls are in flight, the client pings a connection that has received nothing for
 `pingIntervalMs`, and closes it if the ping goes unanswered for `pingTimeoutMs`. Its calls then
 reject with a `FlightConnectionError`, so a connection that stops answering fails a stream instead
@@ -297,11 +301,12 @@ for await (const batch of decodeFlightDataStream(encodeTableToFlightData(table))
 }
 ```
 
-Decoding checks the offsets of every string, binary, list and map column, and rejects with a
-`FlightDecodeError` naming the field when they are corrupt. apache-arrow would read them as wrong
-values without an error. The check reads each offset once per batch; for a server you trust, skip it
-with `decodeFlightDataStream(stream, { validateValues: false })`. Flight SQL queries always check,
-so to skip it there, decode `queryStream` yourself.
+Decoding checks the offsets of every string, binary, list and map column and the indices of every
+dictionary column, and rejects with a `FlightDecodeError` naming the field when they are corrupt or
+a dictionary is missing. apache-arrow would read them as wrong, empty or null values without an
+error. The check reads each offset and index once per batch; for a server you trust, skip it with
+`decodeFlightDataStream(stream, { validateValues: false })`. Flight SQL queries always check, so to
+skip it there, decode `queryStream` yourself.
 
 Each encoded FlightData message holds at most `maxFlightDataBytes` (default 2 MiB) of header and
 body. A larger record batch is sent as row ranges, with dictionary columns re-encoded per range. Set
@@ -335,6 +340,22 @@ const rows = toJsonRows(table)
 
 Pass `{ int64: "bigint" }` to get every 64-bit integer as a `bigint`, and `{ timestamp: "epoch" }`
 to get a timestamp as the integer count of its own unit since 1970-01-01.
+
+### Uploading Data
+
+`withDescriptor` attaches what an upload is for, a dataset path or a command, to its first message:
+
+```ts
+import { encodeTableToFlightData, withDescriptor } from "@qualithm/arrow-flight-client"
+
+const upload = withDescriptor(encodeTableToFlightData(table), {
+  type: "path",
+  path: ["my", "table"]
+})
+for await (const result of client.doPut(upload)) {
+  console.log("server acknowledged:", result.appMetadata)
+}
+```
 
 ### Error Handling
 
