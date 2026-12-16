@@ -1735,6 +1735,77 @@ describe("FlightClient", () => {
       expect(refreshHeaders.Authorization).toBeUndefined()
     })
 
+    describe("while the first handshake has not succeeded", () => {
+      const basic = {
+        type: "basic" as const,
+        credentials: { username: "u", password: "p" }
+      }
+      const session = (
+        token: string
+      ): AsyncIterable<{ protocolVersion: bigint; payload: Uint8Array }> =>
+        asyncIterable([{ protocolVersion: 0n, payload: new TextEncoder().encode(token) }])
+
+      async function put(client: InstanceType<typeof FlightClient>): Promise<void> {
+        for await (const _ of client.doPut(asyncIterable([]))) {
+          // drain
+        }
+      }
+
+      it("holds unary calls and doPut until the session token arrives", async () => {
+        const provider = vi.fn(() => basic)
+        let finishHandshake: () => void = () => undefined
+        const gate = new Promise<void>((resolve) => {
+          finishHandshake = resolve
+        })
+        mockHandshake.mockImplementation(async function* () {
+          await gate
+          yield* session("session-1")
+        })
+        mockGetFlightInfo.mockResolvedValue({ flightDescriptor: {} })
+        mockDoPut.mockReturnValue(asyncIterable([]))
+
+        const client = new FlightClient({ url: "http://localhost:8815", authProvider: provider })
+        const first = client.getFlightInfo({ type: "path", path: ["a"] })
+        await vi.waitFor(() => {
+          expect(mockHandshake).toHaveBeenCalled()
+        })
+        const second = client.getFlightInfo({ type: "path", path: ["b"] })
+        const upload = put(client)
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        expect(mockGetFlightInfo).not.toHaveBeenCalled()
+        expect(mockDoPut).not.toHaveBeenCalled()
+
+        finishHandshake()
+        await Promise.all([first, second, upload])
+
+        expect(authHeaderOf(mockGetFlightInfo, 0)).toBe("Bearer session-1")
+        expect(authHeaderOf(mockGetFlightInfo, 1)).toBe("Bearer session-1")
+        expect(authHeaderOf(mockDoPut, 0)).toBe("Bearer session-1")
+        expect(provider).toHaveBeenCalledTimes(1)
+        expect(mockHandshake).toHaveBeenCalledTimes(1)
+      })
+
+      it("resolves again for a doPut after the first handshake failed", async () => {
+        const provider = vi.fn(() => basic)
+        mockHandshake
+          .mockImplementationOnce(() => {
+            throw new ConnectError("connection refused", Code.Unavailable)
+          })
+          .mockReturnValueOnce(session("session-1"))
+        mockDoPut.mockReturnValue(asyncIterable([]))
+
+        const client = new FlightClient({ url: "http://localhost:8815", authProvider: provider })
+        await expect(put(client)).rejects.toBeInstanceOf(FlightConnectionError)
+        expect(client.authenticated).toBe(false)
+        expect(mockDoPut).not.toHaveBeenCalled()
+
+        await put(client)
+        expect(provider).toHaveBeenCalledTimes(2)
+        expect(authHeaderOf(mockDoPut, 0)).toBe("Bearer session-1")
+        expect(client.authenticated).toBe(true)
+      })
+    })
+
     it("sends no static bearer token once the provider resolves to none", async () => {
       mockGetFlightInfo.mockResolvedValue({ flightDescriptor: {} })
       mockHandshake.mockReturnValue(
