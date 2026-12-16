@@ -2,11 +2,11 @@
   "$schema": "https://deno.land/x/deno/cli/schemas/config-file.v1.json",
   "nodeModulesDir": "manual",
   "imports": {
-    "@connectrpc/connect-node": "npm:@connectrpc/connect-node@2.1.2",
-    "@connectrpc/connect": "npm:@connectrpc/connect@2.1.2",
-    "@bufbuild/protobuf": "npm:@bufbuild/protobuf@2.12.0",
-    "@bufbuild/protobuf/wkt": "npm:@bufbuild/protobuf@2.12.0/wkt",
-    "@bufbuild/protobuf/codegenv2": "npm:@bufbuild/protobuf@2.12.0/codegenv2",
+    "@connectrpc/connect-node": "npm:@connectrpc/connect-node@2.4.1",
+    "@connectrpc/connect": "npm:@connectrpc/connect@2.4.1",
+    "@bufbuild/protobuf": "npm:@bufbuild/protobuf@2.17.0",
+    "@bufbuild/protobuf/wkt": "npm:@bufbuild/protobuf@2.17.0/wkt",
+    "@bufbuild/protobuf/codegenv2": "npm:@bufbuild/protobuf@2.17.0/codegenv2",
     "apache-arrow": "npm:apache-arrow@21.1.0"
   },
   "compilerOptions": {

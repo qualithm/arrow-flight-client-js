@@ -13,7 +13,7 @@ gRPC client support for Apache Arrow Flight and Flight SQL protocols.
 - **Flight SQL** — SQL queries, prepared statements, transactions, and database metadata
 - **Authentication** — Bearer tokens, mTLS, Flight Handshake (BasicAuth), and rotating credentials
 - **Arrow IPC** — Encode/decode Apache Arrow data for streaming transfers
-- **Multi-runtime** — Works with Bun, Node.js 20+, and Deno
+- **Multi-runtime** — Works with Bun, Node.js 22+, and Deno
 
 ## Installation
 
@@ -348,7 +348,7 @@ bun run examples/flight-client.ts
 
 ### Prerequisites
 
-- [Bun](https://bun.sh/) (recommended), Node.js 20+, or [Deno](https://deno.land/)
+- [Bun](https://bun.sh/) (recommended), Node.js 22+, or [Deno](https://deno.land/)
 - [buf](https://buf.build/docs/installation) — required only to regenerate Protocol Buffers bindings
   from `proto/` (`brew install bufbuild/buf/buf`)
 
