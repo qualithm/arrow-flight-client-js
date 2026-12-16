@@ -412,8 +412,12 @@ function checkRecordBatch(
   }
 }
 
-/** A header that is itself the IPC end-of-stream marker, which the decoder reads as a clean end. */
-function isEndOfStream(header: Uint8Array): boolean {
+/**
+ * Whether a header is itself the IPC end-of-stream marker.
+ *
+ * @internal Not part of the package's public API
+ */
+export function isEndOfStream(header: Uint8Array): boolean {
   if (header.byteLength !== 8) {
     return false
   }

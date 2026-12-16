@@ -286,7 +286,8 @@ export class FlightSqlClient implements AsyncDisposable {
   /**
    * Execute a SQL query and return results as a stream of RecordBatches.
    *
-   * Use this for large result sets to avoid loading all data into memory.
+   * Use this for large result sets to avoid loading all data into memory: each
+   * batch is yielded as it arrives, and the next is read only when asked for.
    *
    * @param query - SQL query string
    * @param options - Query execution options
@@ -449,8 +450,8 @@ export class FlightSqlClient implements AsyncDisposable {
       type: FLIGHT_SQL_ACTIONS.CREATE_PREPARED_STATEMENT,
       body: requestBytes
     })) {
-      result = unpackMessage(ActionCreatePreparedStatementResultSchema, response.body)
-      break
+      // Read to the end: leaving early would cancel the action
+      result ??= unpackMessage(ActionCreatePreparedStatementResultSchema, response.body)
     }
 
     if (!result) {
@@ -627,8 +628,8 @@ export class FlightSqlClient implements AsyncDisposable {
       type: FLIGHT_SQL_ACTIONS.BEGIN_TRANSACTION,
       body: requestBytes
     })) {
-      result = unpackMessage(ActionBeginTransactionResultSchema, response.body)
-      break
+      // Read to the end: leaving early would cancel the action
+      result ??= unpackMessage(ActionBeginTransactionResultSchema, response.body)
     }
 
     if (!result) {

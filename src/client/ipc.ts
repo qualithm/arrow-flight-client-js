@@ -26,7 +26,7 @@ import {
 
 import type { FlightData } from "../gen/arrow/flight/Flight_pb.js"
 import { FlightDecodeError, FlightError } from "./errors.js"
-import { checkIpcHeader, type IpcStreamState } from "./ipc-bounds.js"
+import { checkIpcHeader, type IpcStreamState, isEndOfStream } from "./ipc-bounds.js"
 
 /**
  * Result of decoding a single FlightData message.
@@ -58,7 +58,10 @@ export type DecodedFlightData =
  * Decode a stream of FlightData messages into Arrow RecordBatches.
  *
  * The first message typically contains the schema. Subsequent messages
- * contain record batches.
+ * contain record batches. Each batch is yielded as soon as its message
+ * arrives, and the next message is pulled only when the next batch is asked
+ * for, so memory holds about one batch at a time. If the stream fails partway,
+ * the batches before the failure have already been yielded.
  *
  * @param stream - Async iterable of FlightData messages
  * @yields RecordBatch objects
@@ -75,45 +78,31 @@ export type DecodedFlightData =
 export async function* decodeFlightDataStream<T extends TypeMap = TypeMap>(
   stream: AsyncIterable<FlightData>
 ): AsyncGenerator<RecordBatch<T>> {
-  // Collect all IPC data from the stream
-  const ipcChunks: Uint8Array[] = []
-  const bounds: IpcStreamState = {}
-
-  for await (const data of stream) {
-    // Skip empty messages
-    if (data.dataHeader.length === 0 && data.dataBody.length === 0) {
-      continue
+  const frames = frameIpcStream(stream)
+  // Only the decoder's own failures are FlightDecodeErrors; the stream's pass through
+  let source: { error: unknown } | undefined
+  async function* tracked(): AsyncGenerator<Uint8Array> {
+    try {
+      yield* frames
+    } catch (error) {
+      source = { error }
+      throw error
     }
-
-    const bodyLength = checkIpcHeader(data.dataHeader, data.dataBody, bounds)
-
-    // Reconstruct the IPC message by concatenating header and body
-    // Arrow IPC streaming format: [continuation, metadata_size, metadata, body]
-    const ipcMessage = createIpcMessage(data.dataHeader, data.dataBody, bodyLength)
-    ipcChunks.push(ipcMessage)
   }
 
-  if (ipcChunks.length === 0) {
-    return
-  }
-
-  // Combine all chunks into a single buffer for the reader
-  const totalLength = ipcChunks.reduce((sum, chunk) => sum + chunk.length, 0)
-  const combined = new Uint8Array(totalLength)
-  let offset = 0
-  for (const chunk of ipcChunks) {
-    combined.set(chunk, offset)
-    offset += chunk.length
-  }
-
-  // Use RecordBatchReader to decode the IPC stream. The source stream was
-  // drained above, so anything thrown here is the bytes failing to decode.
   try {
-    for await (const batch of RecordBatchReader.from<T>(combined)) {
+    const reader = await RecordBatchReader.from<T>(tracked())
+    for await (const batch of reader) {
       yield batch
     }
   } catch (error) {
+    if (source !== undefined) {
+      throw source.error
+    }
     throw new FlightDecodeError("flight data is not valid arrow ipc", error)
+  } finally {
+    // The reader lets go of its source without closing it when a batch fails to decode
+    await frames.return(undefined)
   }
 }
 
@@ -398,57 +387,43 @@ function compactDictionary(data: Data<Dictionary>): Data<Dictionary> {
 }
 
 /**
- * Create an IPC message from Flight data header and body.
+ * The Arrow IPC stream a Flight stream's messages make up, in chunks: for each
+ * message the continuation marker and metadata size, the metadata padded to 8
+ * bytes, and the body.
  *
- * Arrow IPC streaming format uses a continuation marker, followed by
- * the metadata size, metadata, and body. Only the first `bodyLength` body bytes are framed, so
- * bytes past the declared body can never be read as a further message.
+ * @throws {FlightDecodeError} When a header's lengths don't fit its message
  */
-function createIpcMessage(
-  dataHeader: Uint8Array,
-  dataBody: Uint8Array,
-  bodyLength: number
-): Uint8Array {
-  const body = dataBody.subarray(0, bodyLength)
+async function* frameIpcStream(stream: AsyncIterable<FlightData>): AsyncGenerator<Uint8Array> {
+  const bounds: IpcStreamState = {}
 
-  // Arrow IPC stream format:
-  // - 4 bytes: continuation marker (0xFFFFFFFF)
-  // - 4 bytes: metadata size, padding included (little-endian)
-  // - N bytes: metadata (dataHeader, padded to 8-byte boundary)
-  // - M bytes: body (dataBody)
+  for await (const { dataHeader, dataBody } of stream) {
+    if (dataHeader.length === 0 && dataBody.length === 0) {
+      continue
+    }
+    checkIpcHeader(dataHeader, dataBody, bounds)
+    if (isEndOfStream(dataHeader)) {
+      // The Flight stream's own end ends it; another endpoint's messages may follow
+      continue
+    }
 
-  const continuationMarker = 0xffffffff
-  const alignment = 8
+    const alignment = 8
+    const metadataPaddedLength = Math.ceil(dataHeader.length / alignment) * alignment
+    const prefix = new Uint8Array(8)
+    const view = new DataView(prefix.buffer)
+    view.setUint32(0, 0xffffffff, true)
+    // Readers take the body from right after this many bytes, so it counts the padding
+    view.setInt32(4, metadataPaddedLength, true)
 
-  // Pad metadata to 8-byte boundary
-  const metadataPaddedLength = Math.ceil(dataHeader.length / alignment) * alignment
-  const padding = metadataPaddedLength - dataHeader.length
-
-  const messageLength = 4 + 4 + metadataPaddedLength + body.length
-  const message = new Uint8Array(messageLength)
-  const view = new DataView(message.buffer)
-
-  let offset = 0
-
-  // Write continuation marker
-  view.setUint32(offset, continuationMarker, true)
-  offset += 4
-
-  // Readers take the body from right after this many bytes, so it counts the padding
-  view.setInt32(offset, metadataPaddedLength, true)
-  offset += 4
-
-  // Write metadata (header)
-  message.set(dataHeader, offset)
-  offset += dataHeader.length
-
-  // Add padding (zeros)
-  offset += padding
-
-  // Write body
-  message.set(body, offset)
-
-  return message
+    yield prefix
+    yield dataHeader
+    if (metadataPaddedLength > dataHeader.length) {
+      yield new Uint8Array(metadataPaddedLength - dataHeader.length)
+    }
+    yield dataBody
+    // A read that empties apache-arrow's buffer first waits for another chunk; give it
+    // one, so it never waits for the next message to hand over this one
+    yield new Uint8Array(0)
+  }
 }
 
 /**
@@ -571,19 +546,39 @@ export function* splitIpcStreamMessages(ipcBytes: Uint8Array): Generator<Uint8Ar
 /**
  * Get the schema from a FlightData stream.
  *
- * Decodes the stream to extract the schema from the first record batch.
- * Consumes the stream.
+ * Reads only up to the schema, the stream's first message with content, then
+ * closes the stream. The batches after it are not downloaded, so the stream
+ * cannot be decoded afterwards.
  *
  * @param stream - Async iterable of FlightData messages
- * @returns The Arrow Schema from the stream
+ * @returns The Arrow Schema, or undefined if the stream ends with no message
+ * @throws {FlightDecodeError} When the first message is not a valid schema
  */
 export async function getSchemaFromFlightData(
   stream: AsyncIterable<FlightData>
 ): Promise<Schema | undefined> {
-  // Use decodeFlightDataStream to get the first batch and return its schema
-  for await (const batch of decodeFlightDataStream(stream)) {
-    return batch.schema
+  for await (const { dataHeader, dataBody } of stream) {
+    if (dataHeader.length === 0 && dataBody.length === 0) {
+      continue
+    }
+    checkIpcHeader(dataHeader, dataBody)
+    return decodeSchemaHeader(dataHeader)
   }
 
   return undefined
+}
+
+/** Decodes an IPC message header that must hold a schema. */
+function decodeSchemaHeader(dataHeader: Uint8Array): Schema {
+  let schema: unknown
+  try {
+    const message = Message.decode(dataHeader)
+    schema = message.isSchema() ? message.header() : undefined
+  } catch (error) {
+    throw new FlightDecodeError("flight data is not valid arrow ipc", error)
+  }
+  if (schema === undefined) {
+    throw new FlightDecodeError("flight data stream does not start with a schema")
+  }
+  return schema as Schema
 }

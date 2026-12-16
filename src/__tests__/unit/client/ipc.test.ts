@@ -14,7 +14,7 @@ import {
 } from "apache-arrow"
 import { describe, expect, it } from "vitest"
 
-import { FlightError } from "../../../client/errors.js"
+import { FlightDecodeError, FlightError } from "../../../client/errors.js"
 import {
   createFlightDataFromIpc,
   decodeFlightDataStream,
@@ -294,6 +294,124 @@ describe("IPC encoding/decoding utilities", () => {
       expect(decodedSchema.fields.length).toBe(2)
       expect(decodedSchema.fields[0].name).toBe("id")
       expect(decodedSchema.fields[1].name).toBe("value")
+    })
+  })
+
+  describe("decodeFlightDataStream on a live stream", () => {
+    /** A schema and `count` one-batch messages, all of the test table's shape. */
+    async function messages(count: number): Promise<FlightData[]> {
+      const [schema, batch] = await collect(createTestTable())
+      return [schema, ...Array.from({ length: count }, () => batch)]
+    }
+
+    async function collect(table: Table): Promise<FlightData[]> {
+      const out: FlightData[] = []
+      for await (const data of encodeTableToFlightData(table)) {
+        out.push(data)
+      }
+      return out
+    }
+
+    /** Yields `items`, counting each pull and noting when the consumer closes it. */
+    function live(
+      items: FlightData[],
+      end: () => Promise<void> = async () => Promise.resolve()
+    ): { stream: AsyncIterable<FlightData>; pulled: () => number; closed: () => boolean } {
+      let pulled = 0
+      let closed = false
+      async function* run(): AsyncGenerator<FlightData> {
+        try {
+          for (const item of items) {
+            pulled++
+            yield await Promise.resolve(item)
+          }
+          await end()
+        } finally {
+          closed = true
+        }
+      }
+      return { stream: run(), pulled: () => pulled, closed: () => closed }
+    }
+
+    const never = new Promise<never>(() => undefined)
+
+    it("yields a batch before the stream has more to give", async () => {
+      const { stream, closed } = live(await messages(1), async () => never)
+      const batches = decodeFlightDataStream(stream)
+      const first = await batches.next()
+      expect(first.done).toBe(false)
+      expect((first.value as RecordBatch).numRows).toBe(3)
+      expect(closed()).toBe(false)
+    })
+
+    it("pulls a message only when its batch is asked for", async () => {
+      const { stream, pulled } = live(await messages(5))
+      const batches = decodeFlightDataStream(stream)
+      await batches.next()
+      expect(pulled()).toBe(2)
+      await batches.next()
+      expect(pulled()).toBe(3)
+    })
+
+    it("closes the stream when the consumer stops early", async () => {
+      const { stream, closed, pulled } = live(await messages(5))
+      for await (const _ of decodeFlightDataStream(stream)) {
+        break
+      }
+      expect(closed()).toBe(true)
+      expect(pulled()).toBe(2)
+    })
+
+    it("delivers the batches before a failure, then the stream's own error", async () => {
+      const failure = new Error("connection lost")
+      const { stream } = live(await messages(3), async () => Promise.reject(failure))
+      const rows: number[] = []
+      await expect(
+        (async () => {
+          for await (const batch of decodeFlightDataStream(stream)) {
+            rows.push(batch.numRows)
+          }
+        })()
+      ).rejects.toBe(failure)
+      expect(rows).toEqual([3, 3, 3])
+    })
+
+    it("reports a message that does not decode, and closes the stream", async () => {
+      const [schema, batch, ...rest] = await messages(3)
+      const corrupt = { ...batch, dataHeader: new Uint8Array(16).fill(0xee) }
+      const { stream, closed } = live([schema, batch, corrupt, ...rest])
+      const rows: number[] = []
+      await expect(
+        (async () => {
+          for await (const decoded of decodeFlightDataStream(stream)) {
+            rows.push(decoded.numRows)
+          }
+        })()
+      ).rejects.toBeInstanceOf(FlightDecodeError)
+      expect(rows).toEqual([3])
+      expect(closed()).toBe(true)
+    })
+
+    it("decodes a second endpoint's messages after an end-of-stream marker", async () => {
+      const eos = createFlightDataFromIpc(new Uint8Array())
+      eos.dataHeader = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0])
+      const { stream } = live([...(await messages(1)), eos, ...(await messages(2))])
+      expect((await decodeFlightDataToTable(stream)).numRows).toBe(9)
+    })
+
+    it("stops pulling after the schema when only the schema is wanted", async () => {
+      const { stream, pulled, closed } = live(await messages(5), async () => never)
+      const schema = await getSchemaFromFlightData(stream)
+      expect(schema?.fields.map(String)).toEqual(createTestTable().schema.fields.map(String))
+      expect(pulled()).toBe(1)
+      expect(closed()).toBe(true)
+    })
+
+    it("refuses a schema read from a stream that starts with a batch", async () => {
+      const [, batch] = await messages(1)
+      await expect(getSchemaFromFlightData(asyncIterable([batch]))).rejects.toThrow(
+        "flight data stream does not start with a schema"
+      )
     })
   })
 

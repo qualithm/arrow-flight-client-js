@@ -65,7 +65,7 @@ const client = createFlightSqlClient({
 const table = await client.query("SELECT * FROM users LIMIT 10")
 console.log(`Got ${table.numRows} rows`)
 
-// Stream large results
+// Stream large results, one batch in memory at a time
 for await (const batch of client.queryBatches("SELECT * FROM large_table")) {
   console.log(`Batch: ${batch.numRows} rows`)
 }
@@ -227,6 +227,8 @@ const table = await sqlClient.query("SELECT * FROM users", {
   signal: AbortSignal.timeout(10_000)
 })
 ```
+
+Leaving a stream's loop early, by `break`, `return` or a throw, cancels its call on the server.
 
 A query bounded by a signal, `AbortSignal.timeout()` included, rejects with a
 `FlightCancelledError`, not a `FlightTimeoutError`. `query`, `queryBatches`, `queryStream` and
