@@ -50,7 +50,10 @@ vi.mock("@connectrpc/connect-node", () => ({
   createGrpcTransport: mockCreateGrpcTransport
 }))
 
-const mockSessionManager = vi.fn()
+const mockSessionManagerClose = vi.fn()
+const mockSessionManager = vi.fn(function (this: { close: () => void }) {
+  this.close = mockSessionManagerClose
+})
 vi.mock("../../../client/session-manager.js", () => ({
   WindowedSessionManager: mockSessionManager
 }))
@@ -215,14 +218,21 @@ describe("FlightClient", () => {
     it("lets a per-call timeoutMs and signal override the client deadline", async () => {
       mockPollFlightInfo.mockResolvedValue({})
       const client = new FlightClient({ url: "http://localhost:8815" })
-      const { signal } = new AbortController()
+      const controller = new AbortController()
 
-      await client.pollFlightInfo({ type: "path", path: ["test"] }, { timeoutMs: 5, signal })
-
-      expect(mockPollFlightInfo).toHaveBeenCalledWith(
-        expect.anything(),
-        expect.objectContaining({ timeoutMs: 5, signal })
+      await client.pollFlightInfo(
+        { type: "path", path: ["test"] },
+        { timeoutMs: 5, signal: controller.signal }
       )
+
+      const [, call] = mockPollFlightInfo.mock.calls[0] as [
+        unknown,
+        { timeoutMs: number; signal: AbortSignal }
+      ]
+      expect(call.timeoutMs).toBe(5)
+      expect(call.signal.aborted).toBe(false)
+      controller.abort("stop")
+      expect(call.signal.reason).toBe("stop")
     })
 
     it("sets no default deadline on streaming calls", async () => {
