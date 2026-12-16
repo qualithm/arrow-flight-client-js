@@ -160,11 +160,15 @@ export type EncodeFlightDataOptions = {
  *
  * Produces a stream of FlightData messages suitable for DoPut operations.
  * The first message contains the schema, followed by record batch messages.
+ * Each batch is encoded when it is asked for, and the next is pulled from
+ * `batches` only after it has been sent, so an upload holds one batch at a time
+ * and a source with no end starts uploading at once.
  * A batch whose messages would exceed `maxFlightDataBytes` is split into row
  * ranges that fit.
  *
  * Every batch must match `schema` exactly: the same field names, types,
- * dictionary ids and nullability, in the same order.
+ * dictionary ids and nullability, in the same order. An array is checked whole
+ * before the first message; a lazy source's batches are checked as they arrive.
  *
  * @param batches - Async iterable of RecordBatch objects to encode
  * @param schema - Arrow Schema for the data
@@ -190,27 +194,25 @@ export async function* encodeRecordBatchesToFlightData(
 ): AsyncGenerator<FlightData> {
   const maxBytes = resolveMaxFlightDataBytes(options)
 
-  // Collect all batches first (we need to write them as a complete IPC stream)
-  const batchArray: RecordBatch[] = []
-  for await (const batch of batches) {
-    batchArray.push(batch)
+  // A caller that holds every batch already hears of a bad one before any is sent
+  if (Array.isArray(batches)) {
+    checkBatchSchemas(batches as RecordBatch[], schema)
   }
-  checkBatchSchemas(batchArray, schema)
-
-  const pieces: RecordBatch[] = []
-  for (const batch of batchArray) {
-    fitBatch(batch, maxBytes, pieces)
-  }
-
-  const ipcBytes = writeIpcStream(pieces, schema)
 
   // The Flight wire contract requires the schema as its own first FlightData
-  // message and each record batch (or dictionary delta) as a discrete message.
-  // The IPC stream already holds them as separate messages — split at the
-  // message boundaries so the server decoder sees one logical message per
-  // FlightData rather than an unparseable concatenated blob.
-  for (const messageBytes of splitIpcStreamMessages(ipcBytes)) {
-    yield createFlightData(messageBytes)
+  // message and each record batch (or dictionary delta) as a discrete message,
+  // never a concatenated IPC stream.
+  for (const message of encodeIpcStream(schema)) {
+    yield message
+  }
+
+  const sent: SentDictionaries = new Map()
+  let index = 0
+  for await (const batch of batches) {
+    checkBatchSchema(batch, schema, index++)
+    for (const piece of encodeBatch(batch, maxBytes)) {
+      yield* unsentMessages(piece, sent)
+    }
   }
 }
 
@@ -225,18 +227,22 @@ export async function* encodeRecordBatchesToFlightData(
  * @throws {FlightError} Naming the first batch that does not match, and how
  */
 export function checkBatchSchemas(batches: readonly RecordBatch[], schema: Schema): void {
-  batches.forEach((batch: unknown, index) => {
-    if (!(batch instanceof RecordBatch)) {
-      throw new FlightError(
-        `record batch ${String(index)} came from a different copy of apache-arrow than this client uses. Ensure a single apache-arrow instance is installed`
-      )
-    }
-    if (!util.compareSchemas(schema, batch.schema)) {
-      throw new FlightError(
-        `record batch ${String(index)} does not match the schema: ${schemaDifference(batch.schema, schema)}`
-      )
-    }
+  batches.forEach((batch, index) => {
+    checkBatchSchema(batch, schema, index)
   })
+}
+
+function checkBatchSchema(batch: unknown, schema: Schema, index: number): void {
+  if (!(batch instanceof RecordBatch)) {
+    throw new FlightError(
+      `record batch ${String(index)} came from a different copy of apache-arrow than this client uses. Ensure a single apache-arrow instance is installed`
+    )
+  }
+  if (!util.compareSchemas(schema, batch.schema)) {
+    throw new FlightError(
+      `record batch ${String(index)} does not match the schema: ${schemaDifference(batch.schema, schema)}`
+    )
+  }
 }
 
 /** Describe the first field in which a batch's schema differs from the declared one. */
@@ -289,40 +295,32 @@ function resolveMaxFlightDataBytes(options: EncodeFlightDataOptions | undefined)
   return maxBytes
 }
 
-/** Write `batches` as one Arrow IPC stream, schema first. */
-function writeIpcStream(batches: readonly RecordBatch[], schema: Schema): Uint8Array {
+/** The messages of one Arrow IPC stream: the schema, then `batch`'s dictionaries and `batch` itself. */
+function encodeIpcStream(schema: Schema, batch?: RecordBatch): FlightData[] {
   const writer = new RecordBatchStreamWriter()
   writer.reset(undefined, schema)
-  for (const batch of batches) {
+  if (batch !== undefined) {
     writer.write(batch)
   }
   writer.finish()
-  return writer.toUint8Array(true)
+  return Array.from(splitIpcStreamMessages(writer.toUint8Array(true)), createFlightData)
 }
 
-/** The largest message `batch` encodes to on its own, its dictionaries included and its schema not. */
-function largestMessageBytes(batch: RecordBatch): number {
-  let largest = 0
-  let first = true
-  for (const messageBytes of splitIpcStreamMessages(writeIpcStream([batch], batch.schema))) {
-    if (first) {
-      first = false
-      continue
-    }
-    const { header, body } = parseIpcMessage(messageBytes)
-    largest = Math.max(largest, header.length + body.length)
-  }
-  return largest
-}
+/** A record batch and the messages it encodes to: its dictionaries, then the batch. */
+type EncodedBatch = { batch: RecordBatch; messages: FlightData[] }
 
 /**
- * Append `batch` to `out`, or, when one of its messages is over `maxBytes`,
- * halves of it with their dictionaries re-encoded, split again until each fits.
+ * Encode `batch`, or, when one of its messages is over `maxBytes`, halves of it
+ * with their dictionaries re-encoded, split again until each fits.
  */
-function fitBatch(batch: RecordBatch, maxBytes: number, out: RecordBatch[]): void {
-  const largest = largestMessageBytes(batch)
+function* encodeBatch(batch: RecordBatch, maxBytes: number): Generator<EncodedBatch> {
+  const [, ...messages] = encodeIpcStream(batch.schema, batch)
+  const largest = messages.reduce(
+    (max, { dataHeader, dataBody }) => Math.max(max, dataHeader.length + dataBody.length),
+    0
+  )
   if (largest <= maxBytes) {
-    out.push(batch)
+    yield { batch, messages }
     return
   }
   if (batch.numRows <= 1) {
@@ -331,8 +329,45 @@ function fitBatch(batch: RecordBatch, maxBytes: number, out: RecordBatch[]): voi
     )
   }
   const middle = Math.ceil(batch.numRows / 2)
-  fitBatch(compactDictionaries(batch.slice(0, middle)), maxBytes, out)
-  fitBatch(compactDictionaries(batch.slice(middle)), maxBytes, out)
+  yield* encodeBatch(compactDictionaries(batch.slice(0, middle)), maxBytes)
+  yield* encodeBatch(compactDictionaries(batch.slice(middle)), maxBytes)
+}
+
+/** The id of the dictionary a message carries a chunk of, if it carries one. */
+function dictionaryId({ dataHeader }: FlightData): number | undefined {
+  const message = Message.decode(dataHeader)
+  return message.isDictionaryBatch() ? message.header().id : undefined
+}
+
+/** Each dictionary id's chunks the server holds: the first one, and how many. */
+type SentDictionaries = Map<number, { first: Data | undefined; chunks: number }>
+
+/**
+ * A batch's messages without the dictionary chunks already sent, which each
+ * batch's own encoding repeats. A dictionary that starts with another chunk is
+ * a new one and is sent whole; a longer one sends its new chunks as deltas.
+ */
+function* unsentMessages(
+  { batch, messages }: EncodedBatch,
+  sent: SentDictionaries
+): Generator<FlightData> {
+  const before = new Map(sent)
+  const position = new Map<number, number>()
+  for (const message of messages) {
+    const id = dictionaryId(message)
+    if (id === undefined) {
+      yield message
+      continue
+    }
+    const chunk = position.get(id) ?? 0
+    position.set(id, chunk + 1)
+    const first = batch.dictionaries.get(id)?.data[0] as Data | undefined
+    const held = before.get(id)
+    if (held?.first !== first || chunk >= (held?.chunks ?? 0)) {
+      yield message
+    }
+    sent.set(id, { first, chunks: chunk + 1 })
+  }
 }
 
 /**
@@ -433,7 +468,7 @@ async function* frameIpcStream(stream: AsyncIterable<FlightData>): AsyncGenerato
  * creating a properly structured FlightData message.
  *
  * @param ipcBytes - Raw Arrow IPC bytes from RecordBatchStreamWriter
- * @returns FlightData message with separated header and body
+ * @returns FlightData message whose header and body are views of `ipcBytes`
  */
 export function createFlightDataFromIpc(ipcBytes: Uint8Array): FlightData {
   // Parse the IPC message to extract header and body
@@ -462,7 +497,7 @@ const createFlightData = createFlightDataFromIpc
  *
  * @internal Exported for testing purposes
  * @param ipcBytes - Raw IPC message bytes
- * @returns Object with header and body Uint8Arrays
+ * @returns The header and body, as views of `ipcBytes`
  */
 export function parseIpcMessage(ipcBytes: Uint8Array): { header: Uint8Array; body: Uint8Array } {
   if (ipcBytes.length < 8) {
@@ -494,8 +529,8 @@ export function parseIpcMessage(ipcBytes: Uint8Array): { header: Uint8Array; bod
   const headerEnd = headerStart + metadataSize
   const bodyStart = 8 + metadataPaddedSize
 
-  const header = ipcBytes.slice(headerStart, headerEnd)
-  const body = bodyStart < ipcBytes.length ? ipcBytes.slice(bodyStart) : new Uint8Array()
+  const header = ipcBytes.subarray(headerStart, headerEnd)
+  const body = bodyStart < ipcBytes.length ? ipcBytes.subarray(bodyStart) : new Uint8Array()
 
   return { header, body }
 }
@@ -512,7 +547,7 @@ export function parseIpcMessage(ipcBytes: Uint8Array): { header: Uint8Array; bod
  *
  * @internal Exported for testing purposes
  * @param ipcBytes - The full IPC stream bytes
- * @yields Each individual IPC message's bytes
+ * @yields Each individual IPC message's bytes, as a view of `ipcBytes`
  */
 export function* splitIpcStreamMessages(ipcBytes: Uint8Array): Generator<Uint8Array> {
   const CONTINUATION = 0xffffffff
@@ -534,11 +569,11 @@ export function* splitIpcStreamMessages(ipcBytes: Uint8Array): Generator<Uint8Ar
     const bodyStart = headerStart + metadataPaddedSize
 
     // The body length lives in the message's own flatbuffer header.
-    const message = Message.decode(ipcBytes.slice(headerStart, headerStart + metadataSize))
+    const message = Message.decode(ipcBytes.subarray(headerStart, headerStart + metadataSize))
     const { bodyLength } = message
     const messageEnd = bodyStart + bodyLength
 
-    yield ipcBytes.slice(offset, messageEnd)
+    yield ipcBytes.subarray(offset, messageEnd)
     offset = messageEnd
   }
 }
