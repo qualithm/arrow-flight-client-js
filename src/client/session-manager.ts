@@ -12,11 +12,34 @@ type SessionState = {
 }
 
 /**
+ * Makes `stream.close` with an error code reset a stream whose request body is
+ * unfinished, and nothing more.
+ *
+ * Node.js and Bun end the writable side before they send the reset, so a server
+ * that reads to the end of the body takes a failed upload for a complete one
+ * and can commit part of it. Aborting the stream sends only the reset.
+ */
+function resetWithoutEnding(stream: http2.ClientHttp2Stream, abort: AbortController): void {
+  const close = stream.close.bind(stream)
+  stream.close = (code?: number, callback?: () => void): void => {
+    if (code === undefined || code === 0 || stream.writableEnded || stream.destroyed) {
+      close(code, callback)
+      return
+    }
+    if (callback !== undefined) {
+      stream.once("close", callback)
+    }
+    abort.abort()
+  }
+}
+
+/**
  * An HTTP/2 session manager that
  * - raises each session's connection receive window, which HTTP/2 otherwise
  *   holds at 64 KiB for every stream on the session together
  * - never opens more streams than the server allows at once: a request over the
  *   limit waits, in order, for a stream to close
+ * - resets a stream whose request body is unfinished without first ending it
  * - can be closed for good
  */
 export class ClientSessionManager extends Http2SessionManager {
@@ -58,9 +81,11 @@ export class ClientSessionManager extends Http2SessionManager {
     this.#assertOpen()
     await this.#admission()
     let stream: http2.ClientHttp2Stream
+    const abort = new AbortController()
     try {
       this.#assertOpen()
-      stream = await super.request(method, path, headers, options)
+      const withSignal: http2.ClientSessionRequestOptions = { ...options, signal: abort.signal }
+      stream = await super.request(method, path, headers, withSignal)
       this.#assertOpen()
     } catch (error) {
       this.#opening--
@@ -73,6 +98,7 @@ export class ClientSessionManager extends Http2SessionManager {
       throw error
     }
     this.#opening--
+    resetWithoutEnding(stream, abort)
     const { session } = stream
     if (session === undefined) {
       // Destroyed already, so it holds no slot
