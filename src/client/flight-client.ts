@@ -166,6 +166,43 @@ async function* resendRefusedStream<T>(start: () => AsyncIterable<T>): AsyncGene
   yield* start()
 }
 
+/**
+ * Passes on `source`'s items, noting the error if reading it fails. Connect
+ * reports such a failure as an internal error of the call.
+ */
+function trackFailure<T>(source: AsyncIterable<T>): {
+  items: AsyncIterable<T>
+  failure: () => { error: unknown } | undefined
+} {
+  let failure: { error: unknown } | undefined
+  async function* items(): AsyncGenerator<T> {
+    const iterator = source[Symbol.asyncIterator]()
+    let open = true
+    try {
+      for (;;) {
+        let result: IteratorResult<T>
+        try {
+          result = await iterator.next()
+        } catch (error) {
+          open = false
+          failure = { error }
+          throw error
+        }
+        if (result.done === true) {
+          open = false
+          return
+        }
+        yield result.value
+      }
+    } finally {
+      if (open) {
+        await iterator.return?.()
+      }
+    }
+  }
+  return { items: items(), failure: () => failure }
+}
+
 /** The token bearer credentials carry, if they are bearer credentials with one. */
 function bearerToken(auth: AuthOptions | undefined): string | undefined {
   return auth?.type === "bearer" && auth.token !== "" ? auth.token : undefined
@@ -614,6 +651,10 @@ export class FlightClient implements AsyncDisposable {
    * - `encodeRecordBatchesToFlightData()` - encode RecordBatch stream
    * - `encodeTableToFlightData()` - encode a Table
    *
+   * If `data` throws, the upload is reset without being ended, so the server
+   * cannot take it for a complete one, and the call rejects with the error
+   * `data` threw.
+   *
    * @param data - Async iterable of FlightData messages to upload, the first carrying the descriptor
    * (see `withDescriptor`)
    * @param options - Per-call signal and deadline; no deadline by default
@@ -640,8 +681,9 @@ export class FlightClient implements AsyncDisposable {
     const call = this.#callOptions(options)
     await this.#ensureAuth("doPut")
     const generation = this.#authGeneration
+    const input = trackFailure(data)
     try {
-      const stream = this.#client.doPut(data, {
+      const stream = this.#client.doPut(input.items, {
         ...call,
         ...this.#requestAuth()
       })
@@ -649,6 +691,10 @@ export class FlightClient implements AsyncDisposable {
         yield result
       }
     } catch (error) {
+      const failure = input.failure()
+      if (failure !== undefined) {
+        throw failure.error
+      }
       const wrapped = this.#wrapError(error, "doPut", call.timeoutMs)
       // Refreshed for the caller's next upload, but not replayed: the stream has
       // already been partly drained by the time a rejection arrives
