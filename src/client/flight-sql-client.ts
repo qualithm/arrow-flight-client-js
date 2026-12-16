@@ -756,9 +756,7 @@ export class FlightSqlClient implements AsyncDisposable {
   /** Reads every endpoint of a FlightInfo, one after another. */
   async *#readEndpoints(flightInfo: FlightInfo, call?: CallOptions): AsyncGenerator<FlightData> {
     for (const endpoint of flightInfo.endpoint) {
-      if (endpoint.ticket) {
-        yield* this.#flight.doGet(endpoint.ticket, call)
-      }
+      yield* this.#flight.fetchEndpoint(endpoint, call)
     }
   }
 

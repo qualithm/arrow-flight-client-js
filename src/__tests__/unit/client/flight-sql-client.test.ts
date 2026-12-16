@@ -1,5 +1,11 @@
-import { create, fromBinary, toBinary } from "@bufbuild/protobuf"
-import { anyPack, AnySchema } from "@bufbuild/protobuf/wkt"
+import {
+  create,
+  type DescMessage,
+  fromBinary,
+  type MessageInitShape,
+  toBinary
+} from "@bufbuild/protobuf"
+import { anyPack, AnySchema, anyUnpack } from "@bufbuild/protobuf/wkt"
 import { type RecordBatch, type Table, tableFromArrays } from "apache-arrow"
 import fc from "fast-check"
 import { describe, expect, it, vi } from "vitest"
@@ -8,16 +14,31 @@ import { FlightDecodeError, FlightError } from "../../../client/errors.js"
 import type { FlightClient } from "../../../client/flight-client.js"
 import { FlightSqlClient } from "../../../client/flight-sql-client.js"
 import { encodeRecordBatchesToFlightData, encodeTableToFlightData } from "../../../client/ipc.js"
+import type { CallOptions } from "../../../client/types.js"
 import {
+  type Action,
   type FlightData,
+  type FlightEndpoint,
   type FlightInfo,
   FlightInfoSchema
 } from "../../../gen/arrow/flight/Flight_pb.js"
 import {
+  ActionBeginTransactionRequestSchema,
   ActionBeginTransactionResultSchema,
+  ActionClosePreparedStatementRequestSchema,
   ActionCreatePreparedStatementRequestSchema,
   ActionCreatePreparedStatementResultSchema,
+  ActionEndTransactionRequest_EndTransaction,
+  ActionEndTransactionRequestSchema,
+  CommandGetCatalogsSchema,
+  CommandGetDbSchemasSchema,
+  CommandGetPrimaryKeysSchema,
+  CommandGetTablesSchema,
+  CommandGetTableTypesSchema,
+  CommandPreparedStatementQuerySchema,
+  CommandPreparedStatementUpdateSchema,
   CommandStatementQuerySchema,
+  CommandStatementUpdateSchema,
   DoPutUpdateResultSchema
 } from "../../../gen/arrow/flight/FlightSql_pb.js"
 import { collectFlightData } from "../../../testing/index.js"
@@ -64,8 +85,8 @@ function createMockFlightInfo(ticketBytes = new Uint8Array([1, 2, 3])): FlightIn
 function createMockPreparedStatementResponse(): { body: Uint8Array } {
   const msg = create(ActionCreatePreparedStatementResultSchema, {
     preparedStatementHandle: new Uint8Array([1, 2, 3, 4]),
-    datasetSchema: new Uint8Array(),
-    parameterSchema: new Uint8Array()
+    datasetSchema: new Uint8Array([5, 6]),
+    parameterSchema: new Uint8Array([7, 8, 9])
   })
   return { body: toBinary(AnySchema, anyPack(ActionCreatePreparedStatementResultSchema, msg)) }
 }
@@ -87,7 +108,7 @@ function createMockTransactionResponse(): { body: Uint8Array } {
 
 // Create mock FlightClient factory
 function createMockFlightClient(overrides: Partial<FlightClient> = {}): FlightClient {
-  return {
+  const client = {
     url: "https://flight.example.com:8815",
     closed: false,
     authenticated: false,
@@ -102,8 +123,14 @@ function createMockFlightClient(overrides: Partial<FlightClient> = {}): FlightCl
     authenticate: vi.fn(),
     handshake: vi.fn(),
     close: vi.fn(),
+    async *fetchEndpoint({ ticket }: FlightEndpoint, options?: CallOptions) {
+      if (ticket !== undefined) {
+        yield* client.doGet(ticket, options)
+      }
+    },
     ...overrides
   } as unknown as FlightClient
+  return client
 }
 
 describe("FlightSqlClient", () => {
@@ -184,7 +211,7 @@ describe("FlightSqlClient", () => {
   })
 
   describe("getQueryInfo", () => {
-    it("calls getFlightInfo with cmd descriptor", async () => {
+    it("returns the FlightInfo, passing on the call options", async () => {
       const mockFlightInfo = {
         endpoint: [{ ticket: { ticket: new Uint8Array() } }]
       }
@@ -195,12 +222,7 @@ describe("FlightSqlClient", () => {
       const { signal } = new AbortController()
       const info = await client.getQueryInfo("SELECT * FROM users", { signal })
 
-      expect(mockGetFlightInfo).toHaveBeenCalledWith(
-        expect.objectContaining({
-          cmd: expect.any(Uint8Array)
-        }),
-        { signal }
-      )
+      expect(mockGetFlightInfo).toHaveBeenCalledWith(expect.anything(), { signal })
       expect(info).toEqual(mockFlightInfo)
     })
   })
@@ -429,20 +451,6 @@ describe("FlightSqlClient", () => {
   })
 
   describe("prepare", () => {
-    it("calls doAction with CreatePreparedStatement type", async () => {
-      const mockDoAction = vi.fn().mockReturnValue(asyncIterable([]))
-      const mockFlight = createMockFlightClient({ doAction: mockDoAction })
-      const client = new FlightSqlClient(mockFlight)
-
-      // The call will fail because no response, but we verify it was called
-      await expect(client.prepare("SELECT * FROM users WHERE id = ?")).rejects.toThrow()
-
-      expect(mockDoAction).toHaveBeenCalledWith({
-        type: "CreatePreparedStatement",
-        body: expect.any(Uint8Array)
-      })
-    })
-
     it("throws when no response received", async () => {
       const mockDoAction = vi.fn().mockReturnValue(asyncIterable([]))
       const mockFlight = createMockFlightClient({ doAction: mockDoAction })
@@ -463,29 +471,8 @@ describe("FlightSqlClient", () => {
       const stmt = await client.prepare("SELECT * FROM users WHERE id = ?")
 
       expect(stmt.handle).toEqual(new Uint8Array([1, 2, 3, 4]))
-      expect(stmt.datasetSchema).toBeInstanceOf(Uint8Array)
-      expect(stmt.parameterSchema).toBeInstanceOf(Uint8Array)
-    })
-  })
-
-  describe("closePreparedStatement", () => {
-    it("calls doAction with ClosePreparedStatement type", async () => {
-      const mockDoAction = vi.fn().mockReturnValue(asyncIterable([]))
-      const mockFlight = createMockFlightClient({ doAction: mockDoAction })
-      const client = new FlightSqlClient(mockFlight)
-
-      const stmt = {
-        handle: new Uint8Array([10, 20, 30]),
-        datasetSchema: new Uint8Array(),
-        parameterSchema: new Uint8Array()
-      }
-
-      await client.closePreparedStatement(stmt)
-
-      expect(mockDoAction).toHaveBeenCalledWith({
-        type: "ClosePreparedStatement",
-        body: expect.any(Uint8Array)
-      })
+      expect(stmt.datasetSchema).toEqual(new Uint8Array([5, 6]))
+      expect(stmt.parameterSchema).toEqual(new Uint8Array([7, 8, 9]))
     })
   })
 
@@ -766,20 +753,6 @@ describe("FlightSqlClient", () => {
   })
 
   describe("beginTransaction", () => {
-    it("calls doAction with BeginTransaction type", async () => {
-      const mockDoAction = vi.fn().mockReturnValue(asyncIterable([]))
-      const mockFlight = createMockFlightClient({ doAction: mockDoAction })
-      const client = new FlightSqlClient(mockFlight)
-
-      // The call will fail because no response, but we verify it was called
-      await expect(client.beginTransaction()).rejects.toThrow()
-
-      expect(mockDoAction).toHaveBeenCalledWith({
-        type: "BeginTransaction",
-        body: expect.any(Uint8Array)
-      })
-    })
-
     it("throws when no response received", async () => {
       const mockDoAction = vi.fn().mockReturnValue(asyncIterable([]))
       const mockFlight = createMockFlightClient({ doAction: mockDoAction })
@@ -801,64 +774,7 @@ describe("FlightSqlClient", () => {
     })
   })
 
-  describe("commit", () => {
-    it("calls doAction with EndTransaction type", async () => {
-      const mockDoAction = vi.fn().mockReturnValue(asyncIterable([]))
-      const mockFlight = createMockFlightClient({ doAction: mockDoAction })
-      const client = new FlightSqlClient(mockFlight)
-
-      const txn = { id: new Uint8Array([100, 101, 102]) }
-
-      await client.commit(txn)
-
-      expect(mockDoAction).toHaveBeenCalledWith({
-        type: "EndTransaction",
-        body: expect.any(Uint8Array)
-      })
-    })
-  })
-
-  describe("rollback", () => {
-    it("calls doAction with EndTransaction type", async () => {
-      const mockDoAction = vi.fn().mockReturnValue(asyncIterable([]))
-      const mockFlight = createMockFlightClient({ doAction: mockDoAction })
-      const client = new FlightSqlClient(mockFlight)
-
-      const txn = { id: new Uint8Array([100, 101, 102]) }
-
-      await client.rollback(txn)
-
-      expect(mockDoAction).toHaveBeenCalledWith({
-        type: "EndTransaction",
-        body: expect.any(Uint8Array)
-      })
-    })
-  })
-
   describe("getCatalogs", () => {
-    it("calls getFlightInfo with cmd descriptor", async () => {
-      const mockFlightInfo = {
-        endpoint: [{ ticket: { ticket: new Uint8Array([1, 2, 3]) } }],
-        schema: new Uint8Array()
-      }
-      const mockGetFlightInfo = vi.fn().mockResolvedValue(mockFlightInfo)
-      const mockDoGet = vi.fn().mockReturnValue(asyncIterable([]))
-      const mockFlight = createMockFlightClient({
-        getFlightInfo: mockGetFlightInfo,
-        doGet: mockDoGet
-      })
-      const client = new FlightSqlClient(mockFlight)
-
-      // Rejects, since neither the FlightInfo nor the stream has a schema
-      await expect(client.getCatalogs()).rejects.toThrow()
-
-      expect(mockGetFlightInfo).toHaveBeenCalledWith(
-        expect.objectContaining({
-          cmd: expect.any(Uint8Array)
-        })
-      )
-    })
-
     it("returns a Table on success", async () => {
       const flightData = await createFlightDataArray()
       const mockFlightInfo = createMockFlightInfo()
@@ -898,105 +814,191 @@ describe("FlightSqlClient", () => {
     })
   })
 
-  describe("getDbSchemas", () => {
-    it("calls getFlightInfo with cmd descriptor", async () => {
-      const mockFlightInfo = {
-        endpoint: [{ ticket: { ticket: new Uint8Array([1, 2, 3]) } }],
-        schema: new Uint8Array()
-      }
-      const mockGetFlightInfo = vi.fn().mockResolvedValue(mockFlightInfo)
-      const mockDoGet = vi.fn().mockReturnValue(asyncIterable([]))
-      const mockFlight = createMockFlightClient({
-        getFlightInfo: mockGetFlightInfo,
-        doGet: mockDoGet
-      })
-      const client = new FlightSqlClient(mockFlight)
+  describe("the command the server receives", () => {
+    const query = `SELECT '${"long enough for a two-byte length ".repeat(5)}'`
+    const transactionId = new Uint8Array([7, 7])
+    const handle = new Uint8Array([1, 2])
+    const statement = {
+      handle,
+      datasetSchema: new Uint8Array(),
+      parameterSchema: new Uint8Array()
+    }
 
-      // Rejects, since neither the FlightInfo nor the stream has a schema
-      await expect(client.getDbSchemas({ catalog: "my_catalog" })).rejects.toThrow()
+    /** One call: the RPC or action it makes, and the command it packs in an Any. */
+    function command<T extends DescMessage>(
+      name: string,
+      call: (client: FlightSqlClient) => unknown,
+      via: string,
+      schema: T,
+      fields: MessageInitShape<T>
+    ): [string, (client: FlightSqlClient) => unknown, string, DescMessage, unknown] {
+      return [name, call, via, schema, create(schema, fields)]
+    }
 
-      expect(mockGetFlightInfo).toHaveBeenCalledWith(
-        expect.objectContaining({
-          cmd: expect.any(Uint8Array)
+    it.each([
+      command(
+        "getQueryInfo",
+        async (c) => c.getQueryInfo(query, { transactionId }),
+        "getFlightInfo",
+        CommandStatementQuerySchema,
+        { query, transactionId }
+      ),
+      command("query", async (c) => c.query(query), "getFlightInfo", CommandStatementQuerySchema, {
+        query
+      }),
+      command(
+        "query in a transaction",
+        async (c) => c.query(query, { transactionId }),
+        "getFlightInfo",
+        CommandStatementQuerySchema,
+        { query, transactionId }
+      ),
+      command(
+        "executeUpdate",
+        async (c) => c.executeUpdate(query),
+        "doPut",
+        CommandStatementUpdateSchema,
+        { query }
+      ),
+      command(
+        "executeUpdate in a transaction",
+        async (c) => c.executeUpdate(query, { transactionId }),
+        "doPut",
+        CommandStatementUpdateSchema,
+        { query, transactionId }
+      ),
+      command(
+        "prepare",
+        async (c) => c.prepare(query),
+        "CreatePreparedStatement",
+        ActionCreatePreparedStatementRequestSchema,
+        { query }
+      ),
+      command(
+        "prepare in a transaction",
+        async (c) => c.prepare(query, transactionId),
+        "CreatePreparedStatement",
+        ActionCreatePreparedStatementRequestSchema,
+        { query, transactionId }
+      ),
+      command(
+        "executePrepared",
+        async (c) => c.executePrepared(statement),
+        "getFlightInfo",
+        CommandPreparedStatementQuerySchema,
+        { preparedStatementHandle: handle }
+      ),
+      command(
+        "executePreparedUpdate",
+        async (c) => c.executePreparedUpdate(statement),
+        "doPut",
+        CommandPreparedStatementUpdateSchema,
+        { preparedStatementHandle: handle }
+      ),
+      command(
+        "closePreparedStatement",
+        async (c) => c.closePreparedStatement(statement),
+        "ClosePreparedStatement",
+        ActionClosePreparedStatementRequestSchema,
+        { preparedStatementHandle: handle }
+      ),
+      command(
+        "beginTransaction",
+        async (c) => c.beginTransaction(),
+        "BeginTransaction",
+        ActionBeginTransactionRequestSchema,
+        {}
+      ),
+      command(
+        "commit",
+        async (c) => c.commit({ id: transactionId }),
+        "EndTransaction",
+        ActionEndTransactionRequestSchema,
+        { transactionId, action: ActionEndTransactionRequest_EndTransaction.COMMIT }
+      ),
+      command(
+        "rollback",
+        async (c) => c.rollback({ id: transactionId }),
+        "EndTransaction",
+        ActionEndTransactionRequestSchema,
+        { transactionId, action: ActionEndTransactionRequest_EndTransaction.ROLLBACK }
+      ),
+      command(
+        "getCatalogs",
+        async (c) => c.getCatalogs(),
+        "getFlightInfo",
+        CommandGetCatalogsSchema,
+        {}
+      ),
+      command(
+        "getDbSchemas",
+        async (c) => c.getDbSchemas({ catalog: "c", dbSchemaFilterPattern: "s%" }),
+        "getFlightInfo",
+        CommandGetDbSchemasSchema,
+        { catalog: "c", dbSchemaFilterPattern: "s%" }
+      ),
+      command(
+        "getTables",
+        async (c) =>
+          c.getTables({
+            catalog: "c",
+            dbSchemaFilterPattern: "s%",
+            tableNameFilterPattern: "t%",
+            tableTypes: ["TABLE", "VIEW"],
+            includeSchema: true
+          }),
+        "getFlightInfo",
+        CommandGetTablesSchema,
+        {
+          catalog: "c",
+          dbSchemaFilterPattern: "s%",
+          tableNameFilterPattern: "t%",
+          tableTypes: ["TABLE", "VIEW"],
+          includeSchema: true
+        }
+      ),
+      command(
+        "getTableTypes",
+        async (c) => c.getTableTypes(),
+        "getFlightInfo",
+        CommandGetTableTypesSchema,
+        {}
+      ),
+      command(
+        "getPrimaryKeys",
+        async (c) => c.getPrimaryKeys("t", { catalog: "c", dbSchema: "s" }),
+        "getFlightInfo",
+        CommandGetPrimaryKeysSchema,
+        { table: "t", catalog: "c", dbSchema: "s" }
+      )
+    ])("of %s is the one named, with its arguments", async (_name, call, via, schema, expected) => {
+      const sent: [via: string, bytes: Uint8Array | undefined][] = []
+      const client = new FlightSqlClient(
+        createMockFlightClient({
+          getFlightInfo: vi.fn().mockImplementation(async ({ cmd }: { cmd: Uint8Array }) => {
+            sent.push(["getFlightInfo", cmd])
+            return Promise.reject(new Error("stop"))
+          }),
+          doPut: vi.fn().mockImplementation(async function* (data: AsyncIterable<FlightData>) {
+            for await (const { flightDescriptor } of data) {
+              sent.push(["doPut", flightDescriptor?.cmd])
+            }
+            yield* []
+          }),
+          doAction: vi.fn().mockImplementation(({ type, body }: Action) => {
+            sent.push([type, body])
+            return asyncIterable([])
+          })
         })
       )
-    })
-  })
 
-  describe("getTables", () => {
-    it("calls getFlightInfo with cmd descriptor", async () => {
-      const mockFlightInfo = {
-        endpoint: [{ ticket: { ticket: new Uint8Array([1, 2, 3]) } }],
-        schema: new Uint8Array()
-      }
-      const mockGetFlightInfo = vi.fn().mockResolvedValue(mockFlightInfo)
-      const mockDoGet = vi.fn().mockReturnValue(asyncIterable([]))
-      const mockFlight = createMockFlightClient({
-        getFlightInfo: mockGetFlightInfo,
-        doGet: mockDoGet
-      })
-      const client = new FlightSqlClient(mockFlight)
+      // Some calls reject for want of an answer, which is not what is tested here
+      await Promise.resolve(call(client)).catch(() => undefined)
 
-      // Rejects, since neither the FlightInfo nor the stream has a schema
-      await expect(client.getTables({ tableTypes: ["TABLE", "VIEW"] })).rejects.toThrow()
-
-      expect(mockGetFlightInfo).toHaveBeenCalledWith(
-        expect.objectContaining({
-          cmd: expect.any(Uint8Array)
-        })
-      )
-    })
-  })
-
-  describe("getTableTypes", () => {
-    it("calls getFlightInfo with cmd descriptor", async () => {
-      const mockFlightInfo = {
-        endpoint: [{ ticket: { ticket: new Uint8Array([1, 2, 3]) } }],
-        schema: new Uint8Array()
-      }
-      const mockGetFlightInfo = vi.fn().mockResolvedValue(mockFlightInfo)
-      const mockDoGet = vi.fn().mockReturnValue(asyncIterable([]))
-      const mockFlight = createMockFlightClient({
-        getFlightInfo: mockGetFlightInfo,
-        doGet: mockDoGet
-      })
-      const client = new FlightSqlClient(mockFlight)
-
-      // Rejects, since neither the FlightInfo nor the stream has a schema
-      await expect(client.getTableTypes()).rejects.toThrow()
-
-      expect(mockGetFlightInfo).toHaveBeenCalledWith(
-        expect.objectContaining({
-          cmd: expect.any(Uint8Array)
-        })
-      )
-    })
-  })
-
-  describe("getPrimaryKeys", () => {
-    it("calls getFlightInfo with cmd descriptor", async () => {
-      const mockFlightInfo = {
-        endpoint: [{ ticket: { ticket: new Uint8Array([1, 2, 3]) } }],
-        schema: new Uint8Array()
-      }
-      const mockGetFlightInfo = vi.fn().mockResolvedValue(mockFlightInfo)
-      const mockDoGet = vi.fn().mockReturnValue(asyncIterable([]))
-      const mockFlight = createMockFlightClient({
-        getFlightInfo: mockGetFlightInfo,
-        doGet: mockDoGet
-      })
-      const client = new FlightSqlClient(mockFlight)
-
-      // Rejects, since neither the FlightInfo nor the stream has a schema
-      await expect(
-        client.getPrimaryKeys("users", { catalog: "my_catalog", dbSchema: "public" })
-      ).rejects.toThrow()
-
-      expect(mockGetFlightInfo).toHaveBeenCalledWith(
-        expect.objectContaining({
-          cmd: expect.any(Uint8Array)
-        })
-      )
+      expect(sent).toHaveLength(1)
+      const [[sentVia, bytes]] = sent
+      expect(sentVia).toBe(via)
+      expect(anyUnpack(fromBinary(AnySchema, bytes ?? new Uint8Array()), schema)).toEqual(expected)
     })
   })
 
@@ -1113,6 +1115,20 @@ describe("FlightSqlClient", () => {
       expect(error).toBeInstanceOf(FlightDecodeError)
       expect((error as Error).message).toBe(
         'expected a arrow.flight.protocol.sql.ActionCreatePreparedStatementResult result, got "type.googleapis.com/arrow.flight.protocol.sql.ActionBeginTransactionResult"'
+      )
+    })
+
+    it("rejects a result that is not in an Any", async () => {
+      const bare = create(ActionCreatePreparedStatementResultSchema, {
+        preparedStatementHandle: new TextEncoder().encode("handle"),
+        datasetSchema: new Uint8Array([5, 6]),
+        parameterSchema: new Uint8Array([7, 8, 9])
+      })
+      const body = toBinary(ActionCreatePreparedStatementResultSchema, bare)
+      await expect(withActionBody(body).prepare("SELECT 1")).rejects.toThrow(
+        new FlightDecodeError(
+          'expected a arrow.flight.protocol.sql.ActionCreatePreparedStatementResult result, got "handle"'
+        )
       )
     })
 

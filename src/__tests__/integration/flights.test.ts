@@ -5,8 +5,14 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
-import { createFlightClient, type FlightClient, type FlightDescriptorInput } from "../../client"
+import {
+  createFlightClient,
+  decodeIpcSchema,
+  type FlightClient,
+  type FlightDescriptorInput
+} from "../../client"
 import { config, serverAvailable } from "./config"
+import { FIXTURE_ROWS } from "./rows"
 
 /** Convert path segments to a FlightDescriptor. */
 function pathDescriptor(...path: string[]): FlightDescriptorInput {
@@ -32,45 +38,27 @@ describe.skipIf(!serverAvailable)("Flight Operations Integration", () => {
   })
 
   describe("listFlights", () => {
-    it("lists available flights", async () => {
-      const flights: unknown[] = []
-
-      for await (const info of client.listFlights()) {
-        flights.push(info)
+    const pathsOf = async (expression = ""): Promise<string[]> => {
+      const paths: string[] = []
+      for await (const info of client.listFlights({
+        expression: new TextEncoder().encode(expression)
+      })) {
+        // Each flight can be fetched: it has a ticket and a schema
+        expect(info.endpoint).toHaveLength(1)
+        expect(info.endpoint[0].ticket?.ticket.length).toBeGreaterThan(0)
+        expect(info.schema.length).toBeGreaterThan(0)
+        paths.push(info.flightDescriptor?.path.join("/") ?? "")
       }
+      return paths
+    }
 
-      // Server should have test fixtures
-      expect(flights.length).toBeGreaterThan(0)
-    })
-
-    it("returns FlightInfo with required fields", async () => {
-      for await (const info of client.listFlights()) {
-        // FlightInfo must have a descriptor
-        expect(info.flightDescriptor).toBeDefined()
-        // Should have at least one endpoint for data retrieval
-        expect(info.endpoint.length).toBeGreaterThanOrEqual(0)
-        // Schema should be present
-        expect(info.schema).toBeDefined()
-        break // Just check the first one
-      }
+    it("lists the fixtures", async () => {
+      const fixtures = Object.values(config.flights).map((path) => path.join("/"))
+      expect(await pathsOf()).toEqual(expect.arrayContaining(fixtures))
     })
 
     it("filters flights with criteria expression", async () => {
-      const allFlights: unknown[] = []
-      for await (const info of client.listFlights()) {
-        allFlights.push(info)
-      }
-
-      // Filter with criteria containing "integers"
-      const filtered: unknown[] = []
-      for await (const info of client.listFlights({
-        expression: new TextEncoder().encode("integers")
-      })) {
-        filtered.push(info)
-      }
-
-      // Filtered results should be a subset
-      expect(filtered.length).toBeLessThanOrEqual(allFlights.length)
+      expect(await pathsOf("integers")).toEqual(["test/integers"])
     })
   })
 
@@ -79,19 +67,16 @@ describe.skipIf(!serverAvailable)("Flight Operations Integration", () => {
       const descriptor = pathDescriptor(...config.flights.integers)
       const info = await client.getFlightInfo(descriptor)
 
-      expect(info.flightDescriptor).toBeDefined()
-      expect(info.schema).toBeDefined()
-      expect(info.schema.length).toBeGreaterThan(0)
-      // test/integers should have records (actual count may vary)
-      expect(info.totalRecords).toBeGreaterThan(0)
+      expect(info.flightDescriptor?.path).toEqual(config.flights.integers)
+      expect(decodeIpcSchema(info.schema).fields.map((f) => f.name)).toEqual(["id", "value"])
+      expect(info.totalRecords).toBe(BigInt(FIXTURE_ROWS))
     })
 
     it("gets flight info for test/strings", async () => {
       const descriptor = pathDescriptor(...config.flights.strings)
       const info = await client.getFlightInfo(descriptor)
 
-      // Verify flight has data (exact count depends on server fixtures)
-      expect(Number(info.totalRecords)).toBeGreaterThan(0)
+      expect(info.totalRecords).toBe(100n)
     })
 
     it("gets flight info for test/empty", async () => {
@@ -120,8 +105,7 @@ describe.skipIf(!serverAvailable)("Flight Operations Integration", () => {
       const descriptor = pathDescriptor(...config.flights.integers)
       const result = await client.getSchema(descriptor)
 
-      expect(result.schema).toBeDefined()
-      expect(result.schema.length).toBeGreaterThan(0)
+      expect(decodeIpcSchema(result.schema).fields.map((f) => f.name)).toEqual(["id", "value"])
     })
 
     it("schema matches getFlightInfo schema", async () => {

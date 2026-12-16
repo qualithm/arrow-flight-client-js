@@ -5,8 +5,9 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
-import { createFlightSqlClient, type FlightSqlClient } from "../../client"
+import { createFlightSqlClient, decodeIpcSchema, type FlightSqlClient } from "../../client"
 import { config, serverAvailable } from "./config"
+import { FIXTURE_ROWS } from "./rows"
 
 describe.skipIf(!serverAvailable)("Query Integration", () => {
   let client: FlightSqlClient
@@ -37,15 +38,8 @@ describe.skipIf(!serverAvailable)("Query Integration", () => {
     it("executes SELECT * query on test.integers", async () => {
       const table = await client.query(`SELECT * FROM ${config.tables.integers}`)
 
-      expect(table).toBeDefined()
-      expect(table.numRows).toBeGreaterThan(0)
-    })
-
-    it("returns correct row count", async () => {
-      const table = await client.query(`SELECT * FROM ${config.tables.integers}`)
-
-      // Verify we got data (exact count depends on server fixtures)
-      expect(table.numRows).toBeGreaterThan(0)
+      expect(table.numRows).toBe(FIXTURE_ROWS)
+      expect(table.get(7)?.toJSON()).toEqual({ id: 7n, value: 70n })
     })
 
     it("handles empty result set", async () => {
@@ -68,14 +62,12 @@ describe.skipIf(!serverAvailable)("Query Integration", () => {
       let totalRows = 0
 
       for await (const batch of client.queryBatches(
-        `SELECT * FROM ${config.tables.integers} LIMIT 100`
+        `SELECT * FROM ${config.tables.integers} LIMIT 10`
       )) {
         totalRows += batch.numRows
       }
 
-      // LIMIT 100 should return at most 100 rows
-      expect(totalRows).toBeGreaterThan(0)
-      expect(totalRows).toBeLessThanOrEqual(100)
+      expect(totalRows).toBe(10)
     })
 
     it("has correct schema fields for integers table", async () => {
@@ -119,15 +111,14 @@ describe.skipIf(!serverAvailable)("Query Integration", () => {
     it("returns FlightInfo for query", async () => {
       const info = await client.getQueryInfo(`SELECT * FROM ${config.tables.integers}`)
 
-      expect(info).toBeDefined()
       expect(info.endpoint.length).toBeGreaterThan(0)
+      expect(info.endpoint[0].ticket?.ticket.length).toBeGreaterThan(0)
     })
 
     it("returns schema information", async () => {
       const info = await client.getQueryInfo(`SELECT * FROM ${config.tables.integers}`)
 
-      expect(info.schema).toBeDefined()
-      expect(info.schema.length).toBeGreaterThan(0)
+      expect(decodeIpcSchema(info.schema).fields.map((f) => f.name)).toEqual(["id", "value"])
     })
   })
 })

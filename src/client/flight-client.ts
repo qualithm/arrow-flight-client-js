@@ -8,6 +8,7 @@ import {
   type ActionType,
   BasicAuthSchema,
   type FlightData,
+  type FlightEndpoint,
   type FlightInfo,
   FlightService,
   type HandshakeResponse,
@@ -29,6 +30,7 @@ import {
   type FlightStatusDetail,
   FlightTimeoutError
 } from "./errors.js"
+import { endpointUrls } from "./locations.js"
 import { ClientSessionManager } from "./session-manager.js"
 import {
   type AuthOptions,
@@ -259,6 +261,8 @@ export class FlightClient implements AsyncDisposable {
   #authGeneration = 0
   /** Coalesces concurrent refreshes so a burst of rejections triggers one handshake. */
   #refreshInFlight: Promise<string | undefined> | undefined
+  /** A client for each other server an endpoint was fetched from, by URL. */
+  readonly #locations = new Map<string, FlightClient>()
 
   /**
    * @param options - Client configuration
@@ -341,6 +345,9 @@ export class FlightClient implements AsyncDisposable {
     }
     this.#lifetime.abort(new ConnectError("client is closed", Code.Canceled))
     this.#sessionManager.close()
+    for (const client of this.#locations.values()) {
+      client.close()
+    }
   }
 
   /** Closes the client when an `await using` scope ends. */
@@ -641,6 +648,75 @@ export class FlightClient implements AsyncDisposable {
       () => this.#client.doGet(ticket, { ...call, ...this.#requestAuth() }),
       call.timeoutMs
     )
+  }
+
+  /**
+   * Retrieve the data of one endpoint of a `FlightInfo`, from the server that
+   * holds it.
+   *
+   * An endpoint that names no location, or asks to reuse the connection, is
+   * fetched from this client's server. For any other, the client opens a
+   * connection to the named server, with this client's authentication, headers
+   * and TLS options, and keeps it for later endpoints until `close()`. Where an
+   * endpoint names several locations, the next is tried when one fails before
+   * it has sent any data.
+   *
+   * @param endpoint - An endpoint from `FlightInfo.endpoint`. One with no
+   * ticket yields nothing
+   * @param options - Per-call signal and deadline; no deadline by default
+   * @yields FlightData messages
+   * @throws {FlightError} If none of the locations is one the client supports:
+   * `grpc`, `grpc+tcp` or `grpc+tls`, and only `grpc+tls` when this client's own
+   * connection is encrypted
+   *
+   * @example
+   * ```ts
+   * const info = await client.getFlightInfo(descriptor)
+   * for (const endpoint of info.endpoint) {
+   *   for await (const batch of decodeFlightDataStream(client.fetchEndpoint(endpoint))) {
+   *     console.log(batch.numRows)
+   *   }
+   * }
+   * ```
+   */
+  async *fetchEndpoint(endpoint: FlightEndpoint, options?: CallOptions): AsyncIterable<FlightData> {
+    this.#assertOpen()
+    const urls = endpointUrls(endpoint, this.url)
+    const { ticket } = endpoint
+    if (ticket === undefined) {
+      return
+    }
+    for (const [index, url] of urls.entries()) {
+      let started = false
+      try {
+        for await (const data of this.#clientAt(url).doGet(ticket, options)) {
+          started = true
+          yield data
+        }
+        return
+      } catch (error) {
+        const stopped = FlightCancelledError.isError(error) || FlightTimeoutError.isError(error)
+        if (started || stopped || index === urls.length - 1) {
+          throw error
+        }
+      }
+    }
+  }
+
+  /** The client for a server: this one for its own URL, else one that shares its options. */
+  #clientAt(url: string): FlightClient {
+    const { origin } = new URL(url)
+    if (origin === new URL(this.url).origin) {
+      return this
+    }
+    const existing = this.#locations.get(origin)
+    if (existing !== undefined) {
+      return existing
+    }
+    this.#assertOpen()
+    const client = new FlightClient({ ...this.#options, url })
+    this.#locations.set(origin, client)
+    return client
   }
 
   /**

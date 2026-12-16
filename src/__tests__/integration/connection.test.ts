@@ -60,7 +60,6 @@ describe.skipIf(!serverAvailable)("FlightClient Integration", () => {
 
       const token = await client.handshake()
 
-      expect(token).toBeDefined()
       expect(token.length).toBeGreaterThan(0)
       expect(client.authenticated).toBe(true)
     })
@@ -76,7 +75,6 @@ describe.skipIf(!serverAvailable)("FlightClient Integration", () => {
 
       const token = await client.handshake()
 
-      expect(token).toBeDefined()
       expect(token.length).toBeGreaterThan(0)
     })
 
@@ -103,7 +101,7 @@ describe.skipIf(!serverAvailable)("FlightClient Integration", () => {
 
       const token = await client.authenticate()
 
-      expect(token).toBeDefined()
+      expect(token).toMatch(/./)
       expect(client.authenticated).toBe(true)
     })
 
