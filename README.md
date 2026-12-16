@@ -55,6 +55,7 @@ client.close()
 
 ```ts
 import { createFlightSqlClient } from "@qualithm/arrow-flight-client"
+import { tableFromArrays } from "apache-arrow"
 
 const client = createFlightSqlClient({
   url: "http://localhost:50051",
@@ -72,7 +73,7 @@ for await (const batch of client.queryBatches("SELECT * FROM large_table")) {
 
 // Prepared statements
 const stmt = await client.prepare("SELECT * FROM users WHERE id = ?")
-const result = await client.executePrepared(stmt)
+const result = await client.executePrepared(stmt, tableFromArrays({ id: [42] }).batches)
 await client.closePreparedStatement(stmt)
 
 // Transactions
@@ -343,8 +344,12 @@ skip it there, decode `queryStream` yourself.
 Each encoded FlightData message holds at most `maxFlightDataBytes` (default 2 MiB) of header and
 body. A larger record batch is sent as row ranges, with dictionary columns re-encoded per range. Set
 it below the server's gRPC message limit with
-`encodeTableToFlightData(table, { maxFlightDataBytes })` or the third argument of
-`executePreparedUpdate`.
+`encodeTableToFlightData(table, { maxFlightDataBytes })` or the third argument of `executePrepared`
+and `executePreparedUpdate`.
+
+Parameters for a prepared statement are Arrow record batches with one column for each placeholder,
+in order. Column names don't matter. Numbers and dictionary-encoded strings, which is what
+`tableFromArrays` makes of JavaScript arrays, are converted to the types the server declares.
 
 ### Arrow Values as JavaScript Rows
 

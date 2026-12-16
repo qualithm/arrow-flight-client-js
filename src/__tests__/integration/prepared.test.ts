@@ -3,7 +3,7 @@
  *
  * Requires a running Arrow Flight SQL server.
  */
-import { tableFromArrays } from "apache-arrow"
+import { type RecordBatch, tableFromArrays } from "apache-arrow"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
 import {
@@ -101,6 +101,37 @@ describe.skipIf(!serverAvailable)("Prepared Statements Integration", () => {
       // Both executions should return the same results
       expect(table1.numRows).toBe(FIXTURE_ROWS)
       expect(table2.numRows).toBe(table1.numRows)
+    })
+  })
+
+  describe("executePrepared with parameters", () => {
+    const valuesFor = async (
+      prepared: PreparedStatement,
+      parameters: RecordBatch[]
+    ): Promise<unknown[]> => {
+      const rows = await client.executePrepared(prepared, parameters)
+      return [...(rows.getChild("value") ?? [])]
+    }
+
+    it("returns only the rows the parameters select, for each binding", async () => {
+      const prepared = await client.prepare(
+        `SELECT value FROM ${config.tables.integers} WHERE id = ?`
+      )
+
+      // Plain numbers, which Arrow makes doubles of, for a 64-bit integer parameter
+      expect(await valuesFor(prepared, tableFromArrays({ id: [7] }).batches)).toEqual([70n])
+      expect(await valuesFor(prepared, tableFromArrays({ id: [12] }).batches)).toEqual([120n])
+      expect(await valuesFor(prepared, tableFromArrays({ id: [-1] }).batches)).toEqual([])
+
+      await client.closePreparedStatement(prepared)
+    })
+
+    it("binds a string", async () => {
+      const prepared = await client.prepare(
+        `SELECT id AS value FROM ${config.tables.strings} WHERE name = ?`
+      )
+      expect(await valuesFor(prepared, tableFromArrays({ name: ["item_7"] }).batches)).toEqual([7n])
+      await client.closePreparedStatement(prepared)
     })
   })
 

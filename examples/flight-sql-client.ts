@@ -21,6 +21,7 @@ import {
   FlightConnectionError,
   FlightError
 } from "@qualithm/arrow-flight-client"
+import { tableFromArrays } from "apache-arrow"
 
 const host = process.env.FLIGHT_HOST ?? "localhost"
 const port = parseInt(process.env.FLIGHT_PORT ?? "50051", 10)
@@ -90,9 +91,8 @@ async function preparedStatement(): Promise<void> {
 
     console.log(`Statement prepared (handle: ${String(stmt.handle.length)} bytes)`)
 
-    // Execute the prepared statement
-    // Note: Parameter binding depends on server support
-    const table = await client.executePrepared(stmt)
+    // Bind a value to the placeholder and execute
+    const table = await client.executePrepared(stmt, tableFromArrays({ id: [42] }).batches)
     console.log(`Result: ${String(table.numRows)} rows`)
 
     // Always close prepared statements when done
