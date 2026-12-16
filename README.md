@@ -297,6 +297,12 @@ for await (const batch of decodeFlightDataStream(encodeTableToFlightData(table))
 }
 ```
 
+Decoding checks the offsets of every string, binary, list and map column, and rejects with a
+`FlightDecodeError` naming the field when they are corrupt. apache-arrow would read them as wrong
+values without an error. The check reads each offset once per batch; for a server you trust, skip it
+with `decodeFlightDataStream(stream, { validateValues: false })`. Flight SQL queries always check,
+so to skip it there, decode `queryStream` yourself.
+
 Each encoded FlightData message holds at most `maxFlightDataBytes` (default 2 MiB) of header and
 body. A larger record batch is sent as row ranges, with dictionary columns re-encoded per range. Set
 it below the server's gRPC message limit with
@@ -374,9 +380,16 @@ try {
 | `FlightCancelledError`  | The call was cancelled (`CANCELLED`), or the client is closed                                        |
 | `FlightAuthError`       | The credentials were refused (`UNAUTHENTICATED`) or could not be obtained                            |
 | `FlightPermissionError` | The credentials were accepted but the call is not allowed (`PERMISSION_DENIED`)                      |
-| `FlightServerError`     | A server status no other class covers; `code` holds its lowercase name, such as `not_found`          |
+| `FlightServerError`     | Any other server status                                                                              |
 
-Each error keeps the underlying `ConnectError` as `cause`.
+Each error keeps the underlying `ConnectError` as `cause`. A `FlightServerError` also holds:
+
+| Field           | Value                                                                                                           |
+| --------------- | --------------------------------------------------------------------------------------------------------------- |
+| `code`          | The gRPC status as a `FlightStatusCode`, its lowercase name: `FlightStatusCode.NotFound` is `"not_found"`       |
+| `message`       | The operation, the code and the server's message                                                                |
+| `details`       | The server's message alone                                                                                      |
+| `statusDetails` | The messages attached to the status, such as `google.rpc.ErrorInfo`, each a `type` name and its encoded `value` |
 
 ## API Reference
 

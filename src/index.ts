@@ -22,6 +22,8 @@ export {
   FlightMessageSizeError,
   FlightPermissionError,
   FlightServerError,
+  FlightStatusCode,
+  type FlightStatusDetail,
   FlightTimeoutError
 } from "./client/index.js"
 
@@ -57,6 +59,7 @@ export type {
   CallOptions,
   Compression,
   DecodedFlightData,
+  DecodeFlightDataOptions,
   EncodeFlightDataOptions,
   ExecuteQueryOptions,
   ExecuteUpdateOptions,
