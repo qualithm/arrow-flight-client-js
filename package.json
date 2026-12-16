@@ -48,7 +48,7 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.0.0"
   },
   "scripts": {
     "analyze:bundle": "bun run scripts/analyze-bundle.ts",
@@ -56,6 +56,7 @@
     "bench": "bun run bench/index.ts",
     "build:watch": "tsc -p tsconfig.build.json --watch",
     "build": "tsc -p tsconfig.build.json && cp -r src/gen dist/gen",
+    "check:proto": "rm -rf node_modules/.tmp/proto && buf generate -o node_modules/.tmp/proto && diff -r node_modules/.tmp/proto/src/gen src/gen",
     "clean": "rm -rf dist",
     "dev": "bun --watch run src/index.ts",
     "docs": "typedoc",
@@ -63,7 +64,7 @@
     "format": "prettier --check .",
     "generate:proto": "buf generate",
     "lint:fix": "eslint --fix .",
-    "lint": "eslint .",
+    "lint": "eslint . && bun run check:proto",
     "prepublishOnly": "bun run clean && bun run build",
     "start": "bun run src/index.ts",
     "test:coverage:unit": "vitest run --coverage src/__tests__/unit",
@@ -76,16 +77,16 @@
     "validate:runtime": "bun run scripts/validate-runtime.ts"
   },
   "dependencies": {
-    "@bufbuild/protobuf": "2.12.0",
-    "@connectrpc/connect": "2.1.2",
-    "@connectrpc/connect-node": "2.1.2"
+    "@bufbuild/protobuf": "^2.17.0",
+    "@connectrpc/connect": "^2.3.0",
+    "@connectrpc/connect-node": "^2.3.0"
   },
   "peerDependencies": {
-    "apache-arrow": "21.1.0"
+    "apache-arrow": "^21.1.0"
   },
   "devDependencies": {
     "@bufbuild/buf": "1.71.0",
-    "@bufbuild/protoc-gen-es": "2.12.0",
+    "@bufbuild/protoc-gen-es": "2.17.0",
     "@eslint/js": "10.0.1",
     "@types/bun": "1.3.14",
     "@vitest/coverage-istanbul": "4.1.12",

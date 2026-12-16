@@ -1,6 +1,20 @@
-import { type RecordBatch, type Table, tableFromArrays } from "apache-arrow"
+import {
+  type DataType,
+  Dictionary,
+  Field,
+  Int32,
+  Int64,
+  makeData,
+  RecordBatch,
+  Schema,
+  Struct,
+  type Table,
+  tableFromArrays,
+  Utf8
+} from "apache-arrow"
 import { describe, expect, it } from "vitest"
 
+import { FlightError } from "../../../client/errors.js"
 import {
   createFlightDataFromIpc,
   decodeFlightDataStream,
@@ -142,6 +156,92 @@ describe("IPC encoding/decoding utilities", () => {
     })
   })
 
+  describe("encodeRecordBatchesToFlightData schema checks", () => {
+    function emptyBatch(...fields: Field[]): RecordBatch {
+      return new RecordBatch(
+        new Schema(fields),
+        makeData({
+          type: new Struct(fields),
+          length: 0,
+          nullCount: 0,
+          children: fields.map(({ type }) => makeData({ type: type as DataType, length: 0 }))
+        })
+      )
+    }
+    const field = (name: string, type: DataType, nullable = true): Field =>
+      new Field(name, type, nullable)
+
+    const long = emptyBatch(field("id", new Int64()))
+    const int = emptyBatch(field("id", new Int32()))
+
+    async function encodeError(batches: RecordBatch[], schema: Schema): Promise<unknown> {
+      const yielded: FlightData[] = []
+      try {
+        for await (const data of encodeRecordBatchesToFlightData(asyncIterable(batches), schema)) {
+          yielded.push(data)
+        }
+      } catch (error) {
+        expect(yielded).toEqual([])
+        return error
+      }
+      throw new Error(`encoded ${String(yielded.length)} messages without an error`)
+    }
+
+    it.each([
+      ["last", [long, long, int], 2],
+      ["middle", [long, int, long], 1]
+    ])("refuses a %s batch of another type", async (_position, batches, index) => {
+      const error = await encodeError(batches, long.schema)
+      expect(error).toBeInstanceOf(FlightError)
+      expect(error).toHaveProperty(
+        "message",
+        `record batch ${String(index)} does not match the schema: field "id" has type Int32, the schema declares Int64`
+      )
+    })
+
+    it.each([
+      [
+        "nullability",
+        emptyBatch(field("id", new Int64(), false)),
+        'nullability differs for field "id": it is not nullable, the schema declares nullable'
+      ],
+      [
+        "a field name",
+        emptyBatch(field("key", new Int64())),
+        'field 0 is named "key", the schema declares "id"'
+      ],
+      [
+        "an extra field",
+        emptyBatch(field("id", new Int64()), field("more", new Int64())),
+        "it has 2 fields, the schema declares 1"
+      ],
+      ["a missing field", emptyBatch(), "it has 0 fields, the schema declares 1"]
+    ])("names a difference in %s", async (_what, batch, difference) => {
+      expect(await encodeError([batch], long.schema)).toHaveProperty(
+        "message",
+        `record batch 0 does not match the schema: ${difference}`
+      )
+    })
+
+    it("names a difference in dictionary id", async () => {
+      const labels = (id: number): RecordBatch =>
+        emptyBatch(field("label", new Dictionary(new Utf8(), new Int32(), id)))
+      expect(await encodeError([labels(2)], labels(1).schema)).toHaveProperty(
+        "message",
+        expect.stringMatching(/field "label" has type .* with id 2, .* with id 1$/)
+      )
+    })
+
+    it("names a duplicate apache-arrow only for a batch of another copy", async () => {
+      const [own] = createTestTable().batches
+      const foreign = { schema: own.schema, data: own.data } as unknown as RecordBatch
+      expect(await encodeError([foreign], createTestTable().schema)).toHaveProperty(
+        "message",
+        expect.stringContaining("different copy of apache-arrow")
+      )
+    })
+  })
+
   describe("decodeFlightDataStream", () => {
     it("decodes empty stream to empty result", async () => {
       const batches: RecordBatch[] = []
@@ -219,6 +319,55 @@ describe("IPC encoding/decoding utilities", () => {
       // Verify structure
       expect(decodedTable.numCols).toBe(originalTable.numCols)
       expect(decodedTable.schema.fields.length).toBe(2)
+    })
+  })
+
+  describe("a data header that is not 8-byte aligned", () => {
+    async function encode(): Promise<FlightData[]> {
+      const messages: FlightData[] = []
+      for await (const data of encodeTableToFlightData(createTestTable())) {
+        messages.push(data)
+      }
+      return messages
+    }
+
+    // Trailing zeros leave the flatbuffer valid, as a 4-byte-aligned builder would
+    function unalign(data: FlightData): FlightData {
+      const dataHeader = new Uint8Array(data.dataHeader.length + 4)
+      dataHeader.set(data.dataHeader)
+      expect(dataHeader.length % 8).toBe(4)
+      return { ...data, dataHeader }
+    }
+
+    const rows = createTestTable().toArray().map(String)
+
+    it("decodes a record batch to its original rows", async () => {
+      const [schema, batch] = await encode()
+      const table = await decodeFlightDataToTable(asyncIterable([schema, unalign(batch)]))
+      expect(table.toArray().map(String)).toEqual(rows)
+    })
+
+    it("decodes a schema followed by an aligned record batch", async () => {
+      const [schema, batch] = await encode()
+      const table = await decodeFlightDataToTable(asyncIterable([unalign(schema), batch]))
+      expect(table.toArray().map(String)).toEqual(rows)
+    })
+
+    it.each([0, 4])("round-trips an ipc message with %i extra metadata bytes", async (extra) => {
+      const [schema, batch] = await encode()
+      const metadataSize = batch.dataHeader.length + extra
+      const bodyStart = 8 + Math.ceil(metadataSize / 8) * 8
+      const ipcBytes = new Uint8Array(bodyStart + batch.dataBody.length)
+      const view = new DataView(ipcBytes.buffer)
+      view.setUint32(0, 0xffffffff, true)
+      view.setInt32(4, metadataSize, true)
+      ipcBytes.set(batch.dataHeader, 8)
+      ipcBytes.set(batch.dataBody, bodyStart)
+
+      const table = await decodeFlightDataToTable(
+        asyncIterable([schema, createFlightDataFromIpc(ipcBytes)])
+      )
+      expect(table.toArray().map(String)).toEqual(rows)
     })
   })
 

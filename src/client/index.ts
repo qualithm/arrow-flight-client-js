@@ -36,6 +36,7 @@ export {
   parseIpcMessage
 } from "./ipc.js"
 export { checkIpcHeader, type IpcStreamState } from "./ipc-bounds.js"
+export { type JsonRowsOptions, toJsonRows } from "./json-rows.js"
 
 // Types
 export type {

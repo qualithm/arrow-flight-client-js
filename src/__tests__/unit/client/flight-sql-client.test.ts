@@ -543,8 +543,8 @@ describe("FlightSqlClient", () => {
 
       // Create parameter batches using async iterable with multiple batches
       // This exercises the withDescriptor generator path
-      const paramTable1 = createTestTable()
-      const paramTable2 = createTestTable()
+      const paramTable1 = tableFromArrays({ id: new Int32Array([1, 2, 3]) })
+      const paramTable2 = tableFromArrays({ id: new Int32Array([4, 5]) })
       async function* asyncParams(): AsyncGenerator<RecordBatch> {
         for (const batch of paramTable1.batches) {
           yield await Promise.resolve(batch)
@@ -580,6 +580,23 @@ describe("FlightSqlClient", () => {
 
       expect(mockDoPut).toHaveBeenCalled()
       expect(result.recordCount).toBe(7n)
+    })
+
+    it("rejects parameter batches of mixed schemas before opening the DoPut", async () => {
+      const mockDoPut = vi.fn()
+      const client = new FlightSqlClient(createMockFlightClient({ doPut: mockDoPut }))
+      const stmt = {
+        handle: new Uint8Array([1, 2, 3]),
+        datasetSchema: new Uint8Array(),
+        parameterSchema: new Uint8Array()
+      }
+      const [first] = createTestTable().batches
+      const [other] = tableFromArrays({ name: ["a"] }).batches
+
+      await expect(client.executePreparedUpdate(stmt, [first, other])).rejects.toThrow(
+        "record batch 1 does not match the schema"
+      )
+      expect(mockDoPut).not.toHaveBeenCalled()
     })
 
     it("handles empty parameters array", async () => {
