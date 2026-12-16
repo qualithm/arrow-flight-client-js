@@ -6,9 +6,6 @@ modules:
   - path: proto
     name: buf.build/qualithm/arrow-flight-client
 
-deps:
-  - buf.build/protocolbuffers/wellknowntypes
-
 lint:
   use:
     - STANDARD

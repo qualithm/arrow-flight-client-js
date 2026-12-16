@@ -18,21 +18,27 @@ This directory contains vendored Protocol Buffer definitions from the Apache Arr
 
 ## Updating
 
-To update the proto files to the latest version:
+Pick the apache/arrow commit to vendor, then fetch both files from it:
 
 ```bash
-curl -sL https://raw.githubusercontent.com/apache/arrow/main/format/Flight.proto \
+commit=aae49e8ba20a021d096288fef261c12d98d0a114
+
+curl -fsSL "https://raw.githubusercontent.com/apache/arrow/$commit/format/Flight.proto" \
   -o proto/arrow/flight/Flight.proto
 
-curl -sL https://raw.githubusercontent.com/apache/arrow/main/format/FlightSql.proto \
+curl -fsSL "https://raw.githubusercontent.com/apache/arrow/$commit/format/FlightSql.proto" \
   -o proto/arrow/flight/FlightSql.proto
 ```
 
-After updating, record the new commit SHA in this README and regenerate TypeScript code with:
+In the same change, record the new commit and date above and in the command, then regenerate the
+TypeScript code with:
 
 ```bash
 bun run generate:proto
 ```
+
+Commit the generator's raw output. Never edit `src/gen` by hand: `bun run lint` runs
+`bun run check:proto`, which regenerates the code and fails on any difference.
 
 ## License
 
