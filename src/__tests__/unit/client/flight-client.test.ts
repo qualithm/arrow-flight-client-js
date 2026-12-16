@@ -1566,6 +1566,98 @@ describe("FlightClient", () => {
     })
   })
 
+  describe("static basic auth", () => {
+    const options = {
+      url: "http://localhost:8815",
+      auth: { type: "basic" as const, credentials: { username: "u", password: "p" } }
+    }
+    const unauthenticated = (): InstanceType<typeof ConnectError> =>
+      new ConnectError("session expired", Code.Unauthenticated)
+    const tokensSent = (): (string | undefined)[] =>
+      mockGetFlightInfo.mock.calls.map(
+        (call) => (call[1] as { headers: Record<string, string> }).headers.Authorization
+      )
+
+    /** Every handshake opens the next numbered session. */
+    function numberSessions(): void {
+      let opened = 0
+      mockHandshake.mockImplementation(() =>
+        asyncIterable([
+          { protocolVersion: 0n, payload: new TextEncoder().encode(`session-${String(++opened)}`) }
+        ])
+      )
+    }
+
+    it("handshakes before the first call, and only once", async () => {
+      numberSessions()
+      mockGetFlightInfo.mockResolvedValue({})
+      const client = new FlightClient(options)
+
+      await client.getFlightInfo({ type: "path", path: ["a"] })
+      await client.getFlightInfo({ type: "path", path: ["b"] })
+
+      expect(tokensSent()).toEqual(["Bearer session-1", "Bearer session-1"])
+      expect(mockHandshake).toHaveBeenCalledTimes(1)
+      expect(client.authenticated).toBe(true)
+    })
+
+    it("handshakes again and retries once when the session is rejected", async () => {
+      numberSessions()
+      mockGetFlightInfo.mockRejectedValueOnce(unauthenticated()).mockResolvedValue({})
+      const client = new FlightClient(options)
+
+      await client.getFlightInfo({ type: "path", path: ["a"] })
+
+      expect(tokensSent()).toEqual(["Bearer session-1", "Bearer session-2"])
+    })
+
+    it("surfaces a second rejection as FlightAuthError", async () => {
+      numberSessions()
+      mockGetFlightInfo.mockRejectedValue(unauthenticated())
+      const client = new FlightClient(options)
+
+      await expect(client.getFlightInfo({ type: "path", path: ["a"] })).rejects.toBeInstanceOf(
+        FlightAuthError
+      )
+      expect(mockGetFlightInfo).toHaveBeenCalledTimes(2)
+    })
+
+    it("shares one handshake between concurrent rejected calls", async () => {
+      numberSessions()
+      mockGetFlightInfo.mockImplementation(
+        async (_descriptor: unknown, { headers }: { headers: Record<string, string> }) =>
+          headers.Authorization === "Bearer session-1"
+            ? Promise.reject(unauthenticated())
+            : Promise.resolve({})
+      )
+      const client = new FlightClient(options)
+
+      await Promise.all(
+        ["a", "b", "c"].map(async (path) => client.getFlightInfo({ type: "path", path: [path] }))
+      )
+
+      expect(mockHandshake).toHaveBeenCalledTimes(2)
+    })
+
+    it("uses the session an explicit authenticate or handshake opened", async () => {
+      numberSessions()
+      mockGetFlightInfo.mockResolvedValue({})
+      const client = new FlightClient(options)
+
+      expect(await client.authenticate()).toBe("session-1")
+      await client.getFlightInfo({ type: "path", path: ["a"] })
+      expect(await client.authenticate()).toBe("session-2")
+      await client.getFlightInfo({ type: "path", path: ["b"] })
+      expect(tokensSent()).toEqual(["Bearer session-1", "Bearer session-2"])
+
+      const other = new FlightClient(options)
+      expect(await other.handshake(new Uint8Array([1]))).toBe("session-3")
+      await other.getFlightInfo({ type: "path", path: ["c"] })
+      expect(tokensSent().at(-1)).toBe("Bearer session-3")
+      expect(mockHandshake).toHaveBeenCalledTimes(3)
+    })
+  })
+
   describe("authProvider", () => {
     // The real rejection shape: ConnectError carries the numeric Code enum.
     const unauthenticated = (): InstanceType<typeof ConnectError> =>

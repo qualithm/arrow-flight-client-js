@@ -31,6 +31,7 @@ import {
 import { WindowedSessionManager } from "./session-manager.js"
 import {
   type AuthOptions,
+  type AuthProvider,
   type CallOptions,
   type FlightAction,
   type FlightClientOptions,
@@ -156,7 +157,9 @@ export class FlightClient implements AsyncDisposable {
   readonly #lifetime = new AbortController()
   #authenticated = false
   #authToken: string | undefined
-  /** Credentials most recently resolved from `authProvider`, if configured. */
+  /** Resolves credentials: `authProvider`, or static basic auth, which needs a handshake too. */
+  readonly #authProvider: AuthProvider | undefined
+  /** Credentials most recently resolved from `#authProvider`, if there is one. */
   #currentAuth: AuthOptions | undefined
   /** Counts the times credentials came into force, to tell which ones a call was sent with. */
   #authGeneration = 0
@@ -171,6 +174,8 @@ export class FlightClient implements AsyncDisposable {
    */
   constructor(options: FlightClientOptions) {
     this.#options = resolveOptions(options)
+    const { auth, authProvider } = this.#options
+    this.#authProvider = authProvider ?? (auth?.type === "basic" ? () => auth : undefined)
 
     // Over a cleartext URL the TLS options would be ignored and credentials sent in plaintext
     if (this.#options.tls !== undefined && !/^https:\/\//i.test(this.#options.url)) {
@@ -253,8 +258,9 @@ export class FlightClient implements AsyncDisposable {
   /**
    * Perform Flight Handshake authentication.
    *
-   * This method is automatically called for clients configured with `auth: { type: "basic" }`.
-   * For custom handshake payloads, call this method directly with raw bytes.
+   * A client with basic credentials runs this itself before its first call, and
+   * again when the server rejects its session as unauthenticated. Call it
+   * directly only to send a custom handshake payload.
    *
    * @param payload - Raw handshake payload (defaults to BasicAuth if auth.type is "basic")
    * @param options - Per-call signal and deadline; the deadline defaults to `timeoutMs`
@@ -266,6 +272,11 @@ export class FlightClient implements AsyncDisposable {
     const token = await this.#requestSessionToken(this.#effectiveAuth(), payload, options)
     this.#authToken = token
     this.#authenticated = true
+    if (this.#options.authProvider === undefined) {
+      // This session stands in for the one the first call would open
+      this.#currentAuth = this.#options.auth
+      this.#authGeneration++
+    }
     return token
   }
 
@@ -340,8 +351,10 @@ export class FlightClient implements AsyncDisposable {
   /**
    * Authenticate with the server using configured credentials.
    *
-   * For basic auth, this calls the Handshake RPC.
-   * For bearer auth, no action is needed (token is sent in headers).
+   * Calls authenticate themselves, so this is only needed to check credentials
+   * early or to replace a session before it expires. For basic auth, it calls
+   * the Handshake RPC. For bearer auth, no action is needed (token is sent in
+   * headers).
    *
    * When an `authProvider` is configured, this re-resolves credentials through
    * it, so callers who know a credential has rotated can adopt it eagerly
@@ -353,12 +366,8 @@ export class FlightClient implements AsyncDisposable {
   async authenticate(): Promise<string | undefined> {
     this.#assertOpen()
 
-    if (this.#options.authProvider !== undefined) {
+    if (this.#authProvider !== undefined) {
       return this.#refreshAuth("authenticate")
-    }
-
-    if (this.#options.auth?.type === "basic") {
-      return this.handshake()
     }
 
     if (this.#options.auth?.type === "bearer") {
@@ -544,8 +553,8 @@ export class FlightClient implements AsyncDisposable {
    * @param options - Per-call signal and deadline; no deadline by default
    * @yields PutResult messages from the server
    * @throws {FlightAuthError} If the server rejects the credentials. The upload
-   * is not replayed, but an `authProvider` has refreshed them by then, so the
-   * caller can upload again at once.
+   * is not replayed, but basic credentials and an `authProvider`'s have been
+   * refreshed by then, so the caller can upload again at once.
    *
    * @example
    * ```ts
@@ -696,7 +705,7 @@ export class FlightClient implements AsyncDisposable {
    * after a failed one, the next call resolves again.
    */
   async #ensureAuth(operation: string): Promise<void> {
-    if (this.#options.authProvider === undefined || this.#currentAuth !== undefined) {
+    if (this.#authProvider === undefined || this.#currentAuth !== undefined) {
       return
     }
     await this.#refreshAuth(operation)
@@ -735,7 +744,7 @@ export class FlightClient implements AsyncDisposable {
 
   /** Calls the provider and applies the credentials it returns. */
   async #resolveFromProvider(): Promise<string | undefined> {
-    const provider = this.#options.authProvider
+    const provider = this.#authProvider
     if (provider === undefined) {
       return undefined
     }
@@ -760,7 +769,7 @@ export class FlightClient implements AsyncDisposable {
 
   /** Whether a failed call is worth retrying with freshly resolved credentials. */
   #canReauth(error: FlightError): boolean {
-    return this.#options.authProvider !== undefined && FlightAuthError.isError(error)
+    return this.#authProvider !== undefined && FlightAuthError.isError(error)
   }
 
   /** Runs a unary call, retrying once with fresh credentials if the server rejects it. */
