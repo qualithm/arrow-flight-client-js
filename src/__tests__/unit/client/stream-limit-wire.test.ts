@@ -244,7 +244,11 @@ describe("calls over the server's concurrent stream limit", () => {
   })
 })
 
-describe("a stream the server refuses", () => {
+// Bun's http2 server resets a stream with NO_ERROR whatever code it is given, so
+// these need the Node.js legs. The last block runs a Bun client against them.
+const serverCannotRefuse = "bun" in process.versions
+
+describe.skipIf(serverCannotRefuse)("a stream the server refuses", () => {
   it("is sent once more", async () => {
     const client = connectTo(await serve())
     refusals = 1
@@ -279,7 +283,7 @@ describe("a stream the server refuses", () => {
   })
 })
 
-// vitest runs on Node.js, whose http2 client queues streams that Bun's refuses
+// On Node.js vitest's own client queues streams that Bun's refuses, so this one is a Bun process
 describe("a client running on Bun", () => {
   async function callsFromBun(url: string, calls: number): Promise<void> {
     const source = fileURLToPath(new URL("../../../client/flight-client.ts", import.meta.url))
@@ -300,7 +304,7 @@ describe("a client running on Bun", () => {
     expect(mostOpen).toBeLessThanOrEqual(10)
   })
 
-  it("sends a refused call once more", async () => {
+  it.skipIf(serverCannotRefuse)("sends a refused call once more", async () => {
     refusals = 1
     await callsFromBun(await serve(), 1)
     expect(received).toBe(2)
