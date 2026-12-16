@@ -33,7 +33,8 @@ export {
   encodeRecordBatchesToFlightData,
   encodeTableToFlightData,
   getSchemaFromFlightData,
-  parseIpcMessage
+  parseIpcMessage,
+  toJsonRows
 } from "./client/index.js"
 
 // Constants
@@ -64,6 +65,7 @@ export type {
   FlightDescriptorInput,
   FlightTicket,
   IpcStreamState,
+  JsonRowsOptions,
   PreparedStatement,
   ResolvedFlightClientOptions,
   TlsOptions,
