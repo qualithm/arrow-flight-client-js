@@ -32,6 +32,7 @@
   },
   "intentionallyNotExported": [
     "FlightData",
+    "FlightEndpoint",
     "FlightInfo",
     "PollInfo",
     "SchemaResult",
