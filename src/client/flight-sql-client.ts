@@ -28,9 +28,9 @@ import {
   CommandPreparedStatementUpdateSchema,
   CommandStatementQuerySchema,
   CommandStatementUpdateSchema,
-  type DoPutUpdateResult,
   DoPutUpdateResultSchema
 } from "../gen/arrow/flight/FlightSql_pb.js"
+import { withDescriptor } from "./descriptor.js"
 import { FlightDecodeError, FlightError } from "./errors.js"
 import { FlightClient } from "./flight-client.js"
 import {
@@ -172,7 +172,7 @@ export type ExecuteUpdateOptions = {
 export type UpdateResult = {
   /**
    * Number of records affected by the update.
-   * -1 indicates an unknown count.
+   * -1 indicates an unknown count: the server sent no result, or said so.
    */
   recordCount: bigint
 }
@@ -433,34 +433,7 @@ export class FlightSqlClient implements AsyncDisposable {
 
     const cmdBytes = packMessage(CommandStatementUpdateSchema, command)
 
-    // For updates, we use DoPut with the command as descriptor
-
-    // Create empty FlightData stream with descriptor
-    async function* emptyStream(): AsyncGenerator<FlightData> {
-      yield (await Promise.resolve({
-        flightDescriptor: {
-          type: 2, // CMD
-          cmd: cmdBytes,
-          path: []
-        },
-        dataHeader: new Uint8Array(),
-        dataBody: new Uint8Array(),
-        appMetadata: new Uint8Array()
-      })) as unknown as FlightData
-    }
-
-    // Execute DoPut and collect result
-    let updateResult: DoPutUpdateResult | undefined
-    for await (const result of this.#flight.doPut(emptyStream())) {
-      // Parse the result as DoPutUpdateResult
-      if (result.appMetadata.length > 0) {
-        updateResult = fromBinary(DoPutUpdateResultSchema, result.appMetadata)
-      }
-    }
-
-    return {
-      recordCount: updateResult?.recordCount ?? -1n
-    }
+    return this.#putUpdate(withDescriptor([], { type: "cmd", cmd: cmdBytes }))
   }
 
   // ── Prepared Statements ─────────────────────────────────────────────
@@ -567,52 +540,12 @@ export class FlightSqlClient implements AsyncDisposable {
 
     const cmdBytes = packMessage(CommandPreparedStatementUpdateSchema, command)
 
-    // If parameters provided, send them via DoPut
-    // Otherwise send empty stream
-    let dataStream: AsyncGenerator<FlightData>
-
-    if (parameters) {
-      const batches = await peekBatches(parameters)
-
-      if (batches !== undefined) {
-        // Wrap encoded data with descriptor
-        async function* withDescriptor(
-          encoded: AsyncIterable<FlightData>
-        ): AsyncGenerator<FlightData> {
-          let first = true
-          for await (const data of encoded) {
-            if (first) {
-              yield {
-                ...data,
-                flightDescriptor: { type: 2, cmd: cmdBytes, path: [] }
-              } as unknown as FlightData
-              first = false
-            } else {
-              yield data
-            }
-          }
-        }
-
-        dataStream = withDescriptor(
-          encodeRecordBatchesToFlightData(batches.all, batches.schema, options)
-        )
-      } else {
-        dataStream = this.#createEmptyStream(cmdBytes)
-      }
-    } else {
-      dataStream = this.#createEmptyStream(cmdBytes)
-    }
-
-    let updateResult: DoPutUpdateResult | undefined
-    for await (const result of this.#flight.doPut(dataStream)) {
-      if (result.appMetadata.length > 0) {
-        updateResult = fromBinary(DoPutUpdateResultSchema, result.appMetadata)
-      }
-    }
-
-    return {
-      recordCount: updateResult?.recordCount ?? -1n
-    }
+    const batches = parameters === undefined ? undefined : await peekBatches(parameters)
+    const encoded =
+      batches === undefined
+        ? []
+        : encodeRecordBatchesToFlightData(batches.all, batches.schema, options)
+    return this.#putUpdate(withDescriptor(encoded, { type: "cmd", cmd: cmdBytes }))
   }
 
   /**
@@ -875,13 +808,13 @@ export class FlightSqlClient implements AsyncDisposable {
     }
   }
 
-  /** Creates an empty FlightData stream with only a descriptor (for updates). */
-  async *#createEmptyStream(cmdBytes: Uint8Array): AsyncGenerator<FlightData> {
-    yield await Promise.resolve({
-      flightDescriptor: { type: 2, cmd: cmdBytes, path: [] },
-      dataHeader: new Uint8Array(),
-      dataBody: new Uint8Array(),
-      appMetadata: new Uint8Array()
-    } as unknown as FlightData)
+  /** Runs an update's DoPut and reads the affected row count from its result. */
+  async #putUpdate(data: AsyncIterable<FlightData>): Promise<UpdateResult> {
+    let recordCount = -1n
+    for await (const { appMetadata } of this.#flight.doPut(data)) {
+      // No bytes at all is how protobuf encodes a count of 0
+      ;({ recordCount } = fromBinary(DoPutUpdateResultSchema, appMetadata))
+    }
+    return { recordCount }
   }
 }

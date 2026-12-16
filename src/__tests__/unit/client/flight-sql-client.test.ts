@@ -328,14 +328,8 @@ describe("FlightSqlClient", () => {
   })
 
   describe("executeUpdate", () => {
-    it("calls doPut and returns unknown count when no metadata", async () => {
-      const mockDoPut = vi.fn().mockReturnValue(
-        asyncIterable([
-          {
-            appMetadata: new Uint8Array() // Empty metadata = unknown count
-          }
-        ])
-      )
+    it("calls doPut and returns unknown count when the server sends no result", async () => {
+      const mockDoPut = vi.fn().mockReturnValue(asyncIterable([]))
       const mockFlight = createMockFlightClient({ doPut: mockDoPut })
       const client = new FlightSqlClient(mockFlight)
 

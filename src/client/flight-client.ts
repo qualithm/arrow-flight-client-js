@@ -8,8 +8,6 @@ import {
   type ActionType,
   BasicAuthSchema,
   type FlightData,
-  type FlightDescriptor,
-  FlightDescriptorSchema,
   type FlightInfo,
   FlightService,
   type HandshakeResponse,
@@ -18,6 +16,7 @@ import {
   type Result,
   type SchemaResult
 } from "../gen/arrow/flight/Flight_pb.js"
+import { toFlightDescriptor } from "./descriptor.js"
 import {
   FlightAuthError,
   FlightCancelledError,
@@ -426,7 +425,7 @@ export class FlightClient implements AsyncDisposable {
     return this.#withReauth(
       "getFlightInfo",
       async () =>
-        this.#client.getFlightInfo(this.#toFlightDescriptor(descriptor), {
+        this.#client.getFlightInfo(toFlightDescriptor(descriptor), {
           ...call,
           ...this.#requestAuth()
         }),
@@ -451,7 +450,7 @@ export class FlightClient implements AsyncDisposable {
     return this.#withReauth(
       "pollFlightInfo",
       async () =>
-        this.#client.pollFlightInfo(this.#toFlightDescriptor(descriptor), {
+        this.#client.pollFlightInfo(toFlightDescriptor(descriptor), {
           ...call,
           ...this.#requestAuth()
         }),
@@ -473,7 +472,7 @@ export class FlightClient implements AsyncDisposable {
     return this.#withReauth(
       "getSchema",
       async () =>
-        this.#client.getSchema(this.#toFlightDescriptor(descriptor), {
+        this.#client.getSchema(toFlightDescriptor(descriptor), {
           ...call,
           ...this.#requestAuth()
         }),
@@ -579,7 +578,8 @@ export class FlightClient implements AsyncDisposable {
    * - `encodeRecordBatchesToFlightData()` - encode RecordBatch stream
    * - `encodeTableToFlightData()` - encode a Table
    *
-   * @param data - Async iterable of FlightData messages to upload (include descriptor in first message)
+   * @param data - Async iterable of FlightData messages to upload, the first carrying the descriptor
+   * (see `withDescriptor`)
    * @param options - Per-call signal and deadline; no deadline by default
    * @yields PutResult messages from the server
    * @throws {FlightAuthError} If the server rejects the credentials. The upload
@@ -588,25 +588,13 @@ export class FlightClient implements AsyncDisposable {
    *
    * @example
    * ```ts
-   * import { encodeTableToFlightData } from "@qualithm/arrow-flight-client"
+   * import { encodeTableToFlightData, withDescriptor } from "@qualithm/arrow-flight-client"
    *
-   * const descriptor = { type: "path", path: ["my", "table"] }
-   * const flightData = encodeTableToFlightData(table)
-   *
-   * // Add descriptor to first message
-   * async function* withDescriptor() {
-   *   let first = true
-   *   for await (const data of flightData) {
-   *     if (first) {
-   *       yield { ...data, flightDescriptor: descriptor }
-   *       first = false
-   *     } else {
-   *       yield data
-   *     }
-   *   }
-   * }
-   *
-   * for await (const result of client.doPut(withDescriptor())) {
+   * const upload = withDescriptor(encodeTableToFlightData(table), {
+   *   type: "path",
+   *   path: ["my", "table"]
+   * })
+   * for await (const result of client.doPut(upload)) {
    *   console.log("Server acknowledged:", result.appMetadata)
    * }
    * ```
@@ -662,14 +650,6 @@ export class FlightClient implements AsyncDisposable {
     if (this.closed) {
       throw new FlightCancelledError("client is closed")
     }
-  }
-
-  /** Converts a FlightDescriptorInput to the proto FlightDescriptor format. */
-  #toFlightDescriptor(input: FlightDescriptorInput): FlightDescriptor {
-    if (input.type === "path") {
-      return create(FlightDescriptorSchema, { type: 1, path: input.path }) // PATH = 1
-    }
-    return create(FlightDescriptorSchema, { type: 2, cmd: input.cmd }) // CMD = 2
   }
 
   /** Builds Node.js HTTP/2 options: the per-stream receive window and TLS configuration. */

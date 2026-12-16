@@ -37,7 +37,8 @@ export {
   encodeTableToFlightData,
   getSchemaFromFlightData,
   parseIpcMessage,
-  toJsonRows
+  toJsonRows,
+  withDescriptor
 } from "./client/index.js"
 
 // Constants

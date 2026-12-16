@@ -21,8 +21,8 @@ import {
   decodeFlightDataToTable,
   encodeTableToFlightData,
   FlightConnectionError,
-  type FlightData,
-  FlightError
+  FlightError,
+  withDescriptor
 } from "@qualithm/arrow-flight-client"
 import { tableFromArrays } from "apache-arrow"
 
@@ -129,29 +129,13 @@ async function uploadData(): Promise<void> {
       score: Float64Array.from([95.5, 87.2, 92.8, 78.9, 88.4])
     })
 
-    // Convert to Flight data format
-    const flightData = encodeTableToFlightData(table)
+    // Encode the table and say where the upload goes
+    const upload = withDescriptor(encodeTableToFlightData(table), {
+      type: "path",
+      path: ["uploads", "scores"]
+    })
 
-    // Add descriptor to first message for upload
-    const descriptor = { type: 1, path: ["uploads", "scores"], cmd: new Uint8Array() } // type: 1 = PATH
-
-    async function* withDescriptor(): AsyncGenerator<FlightData> {
-      let first = true
-      for await (const data of flightData) {
-        if (first) {
-          yield {
-            ...data,
-            flightDescriptor: descriptor
-          } as unknown as typeof data
-          first = false
-        } else {
-          yield data
-        }
-      }
-    }
-
-    // Upload to server
-    for await (const result of client.doPut(withDescriptor())) {
+    for await (const result of client.doPut(upload)) {
       console.log(`Server acknowledged: ${String(result.appMetadata.length)} bytes`)
     }
 
