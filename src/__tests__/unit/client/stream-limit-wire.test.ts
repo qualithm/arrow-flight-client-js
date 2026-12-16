@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process"
 import * as http2 from "node:http2"
-import { type AddressInfo, createServer, type Server } from "node:net"
+import { type AddressInfo, createServer, type Server, type Socket } from "node:net"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 
@@ -9,7 +9,7 @@ import type { ConnectRouter } from "@connectrpc/connect"
 import { connectNodeAdapter, Http2SessionManager } from "@connectrpc/connect-node"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
-import { FlightCancelledError, FlightConnectionError } from "../../../client/errors.js"
+import { FlightCancelledError, FlightConnectionError, FlightError } from "../../../client/errors.js"
 import { FlightClient } from "../../../client/flight-client.js"
 import {
   type FlightData,
@@ -225,6 +225,35 @@ describe("calls over the server's concurrent stream limit", () => {
     client.close()
     await expect(waiting).rejects.toBeInstanceOf(FlightCancelledError)
   })
+
+  // Bun 1.3's http2 never closes the stream here, so only the call's deadline ends it
+  const streamOutlivesSession = "bun" in process.versions && process.versions.bun.startsWith("1.3.")
+
+  it.skipIf(streamOutlivesSession)(
+    "reject when the connection closes before the server's settings arrive",
+    async () => {
+      const accepted: Socket[] = []
+      const server = createServer((socket) => {
+        accepted.push(socket)
+      })
+      const request = vi.spyOn(Http2SessionManager.prototype, "request")
+      const call = connectTo(await listen(server)).getFlightInfo(path)
+      // Node.js calls the stream cancelled, Bun the connection lost
+      const rejected = expect(call).rejects.toBeInstanceOf(FlightError)
+      await vi.waitFor(() => {
+        expect(request).toHaveBeenCalledTimes(1)
+        expect(accepted).toHaveLength(1)
+      })
+      const opened = (await request.mock.results[0].value) as http2.ClientHttp2Stream
+      // What Bun 1.3 reports for a connection whose settings never came. Reading a
+      // limit off it threw from the close event, outside any call
+      Object.defineProperty(opened.session, "remoteSettings", { value: null })
+      for (const socket of accepted) {
+        socket.destroy()
+      }
+      await rejected
+    }
+  )
 
   it("fail together when no connection opens", async () => {
     const url = await listen(createServer())
