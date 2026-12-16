@@ -13,7 +13,9 @@ import {
   RecordBatch,
   Schema,
   Struct,
-  Utf8
+  Utf8,
+  type Vector,
+  vectorFromArray
 } from "apache-arrow"
 import { describe, expect, it } from "vitest"
 
@@ -24,6 +26,7 @@ import {
   encodeRecordBatchesToFlightData
 } from "../../../client/ipc.js"
 import { checkBatchValues } from "../../../client/ipc-values.js"
+import type { FlightData } from "../../../gen/arrow/flight/Flight_pb.js"
 
 const bytes = (text: string): Uint8Array => new TextEncoder().encode(text)
 
@@ -175,5 +178,101 @@ describe("decoding a column with valid offsets", () => {
       data: new Uint8Array(0)
     })
     expect(await roundTrip(empty)).toEqual([])
+  })
+})
+
+describe("decoding a dictionary column", () => {
+  const type = new Dictionary(new Utf8(), new Int32(), 4)
+  const words = (...values: string[]): Vector<Utf8> => vectorFromArray(values, new Utf8())
+  const colours = words("red", "green", "blue")
+  const keys = (indices: number[], dictionary: Vector<Utf8> = colours): Data<typeof type> =>
+    makeData({
+      type,
+      length: indices.length,
+      nullCount: 0,
+      data: Int32Array.from(indices),
+      dictionary
+    })
+
+  async function encode(...columns: Data[]): Promise<FlightData[]> {
+    const batches = columns.map(batchOf)
+    const messages: FlightData[] = []
+    for await (const data of encodeRecordBatchesToFlightData(batches, batches[0].schema)) {
+      messages.push(data)
+    }
+    return messages
+  }
+
+  async function decode(
+    messages: FlightData[],
+    options?: DecodeFlightDataOptions
+  ): Promise<unknown[]> {
+    async function* replay(): AsyncGenerator<FlightData> {
+      for (const message of messages) {
+        yield await Promise.resolve(message)
+      }
+    }
+    const table = await decodeFlightDataToTable(replay(), options)
+    return Array.from(table.getChild("c") ?? [], (value: unknown) => value)
+  }
+
+  async function expectRefused(messages: FlightData[], message: string): Promise<void> {
+    const decoded = decode(messages)
+    await expect(decoded).rejects.toBeInstanceOf(FlightDecodeError)
+    await expect(decoded).rejects.toThrow(message)
+  }
+
+  it("refuses values whose dictionary never arrives, or arrives after them", async () => {
+    const [schema, dictionary, batch] = await encode(keys([0, 1, 2]))
+    const message = 'field "c" has values but its dictionary 4 has not arrived'
+    await expectRefused([schema, batch], message)
+    await expectRefused([schema, batch, dictionary], message)
+    expect(await decode([schema, batch], { validateValues: false })).toEqual([null, null, null])
+  })
+
+  it.each([3, 7, -1])("refuses index %i into 3 values", async (index) => {
+    await expectRefused(
+      await encode(keys([0, index, 2])),
+      `field "c" has index ${String(index)} at row 1, outside the 3 values of dictionary 4`
+    )
+  })
+
+  it("refuses a bad index nested in a list or struct", async () => {
+    await expectRefused(await encode(listOf([0, 1, 2], keys([0, 7]))), 'field "c.item" has index 7')
+
+    const struct = makeData({
+      type: new Struct([new Field("colour", type, true)]),
+      length: 2,
+      nullCount: 0,
+      children: [keys([0, 7])]
+    })
+    await expectRefused(await encode(struct), 'field "c.colour" has index 7')
+  })
+
+  it("ignores the index behind a null", async () => {
+    const column = makeData({
+      type,
+      length: 2,
+      nullCount: 1,
+      nullBitmap: new Uint8Array([0b01]),
+      data: Int32Array.from([2, 99]),
+      dictionary: colours
+    })
+    expect(await decode(await encode(column))).toEqual(["blue", null])
+  })
+
+  it("decodes a batch with no rows whose dictionary was left out", async () => {
+    const [schema, , batch] = await encode(keys([]))
+    expect(await decode([schema, batch])).toEqual([])
+  })
+
+  it("decodes batches that share, extend and replace a dictionary", async () => {
+    const messages = await encode(
+      keys([0, 1]),
+      keys([2, 0]),
+      keys([3, 1], colours.concat(words("pink"))),
+      keys([0], words("grey"))
+    )
+    expect(await decode(messages)).toEqual(["red", "green", "blue", "red", "pink", "green", "grey"])
   })
 })
