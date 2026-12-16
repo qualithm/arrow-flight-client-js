@@ -6,7 +6,7 @@ import {
   toBinary
 } from "@bufbuild/protobuf"
 import { anyPack, AnySchema, anyUnpack } from "@bufbuild/protobuf/wkt"
-import type { RecordBatch, Table, TypeMap } from "apache-arrow"
+import type { RecordBatch, Schema, Table, TypeMap } from "apache-arrow"
 
 import type { FlightData, FlightInfo } from "../gen/arrow/flight/Flight_pb.js"
 import {
@@ -28,19 +28,22 @@ import {
   CommandPreparedStatementUpdateSchema,
   CommandStatementQuerySchema,
   CommandStatementUpdateSchema,
-  type DoPutUpdateResult,
+  DoPutPreparedStatementResultSchema,
   DoPutUpdateResultSchema
 } from "../gen/arrow/flight/FlightSql_pb.js"
+import { withDescriptor } from "./descriptor.js"
 import { FlightDecodeError, FlightError } from "./errors.js"
 import { FlightClient } from "./flight-client.js"
 import {
   checkBatchSchemas,
   decodeFlightDataStream,
   decodeFlightDataToTable,
+  decodeIpcSchema,
   type EncodeFlightDataOptions,
   encodeRecordBatchesToFlightData
 } from "./ipc.js"
-import type { FlightClientOptions, FlightDescriptorInput } from "./types.js"
+import { parameterBinder } from "./parameters.js"
+import type { CallOptions, FlightClientOptions } from "./types.js"
 
 /**
  * Flight SQL action type identifiers.
@@ -95,6 +98,93 @@ function unpackMessage<Desc extends DescMessage>(
 }
 
 /**
+ * Reads only the first of `batches`, for its schema.
+ *
+ * @param batches - The batches a caller passed
+ * @returns That schema and an iterable of every batch, or undefined if there are none
+ * @throws {FlightError} When `batches` is an array and one does not match the first
+ */
+async function peekBatches(
+  batches: AsyncIterable<RecordBatch> | Iterable<RecordBatch>
+): Promise<
+  { schema: Schema; all: AsyncIterable<RecordBatch> | Iterable<RecordBatch> } | undefined
+> {
+  if (Array.isArray(batches)) {
+    const array = batches as RecordBatch[]
+    if (array.length === 0) {
+      return undefined
+    }
+    const { schema } = array[0]
+    // Refused here, before the DoPut opens, so the server never sees part of them
+    checkBatchSchemas(array, schema)
+    return { schema, all: array }
+  }
+
+  async function* each(): AsyncGenerator<RecordBatch> {
+    yield* batches
+  }
+  const source = each()
+  const first = await source.next()
+  if (first.done === true) {
+    return undefined
+  }
+  async function* all(): AsyncGenerator<RecordBatch> {
+    try {
+      yield first.value as RecordBatch
+      yield* source
+    } finally {
+      await source.return(undefined)
+    }
+  }
+  return { schema: first.value.schema, all: all() }
+}
+
+/** The encoded command that runs a prepared query, or binds its parameters. */
+function preparedQuery(handle: Uint8Array): Uint8Array {
+  const command = create(CommandPreparedStatementQuerySchema, { preparedStatementHandle: handle })
+  return packMessage(CommandPreparedStatementQuerySchema, command)
+}
+
+/**
+ * Encodes parameter batches under the schema the statement declares for them.
+ *
+ * @returns The FlightData messages, or undefined if there are no batches
+ */
+async function encodeParameters(
+  { parameterSchema }: PreparedStatement,
+  parameters: AsyncIterable<RecordBatch> | Iterable<RecordBatch> | undefined,
+  options: EncodeFlightDataOptions | undefined
+): Promise<AsyncIterable<FlightData> | undefined> {
+  if (parameters === undefined) {
+    return undefined
+  }
+  const bind = parameterBinder(parameterSchema)
+  async function* each(): AsyncGenerator<RecordBatch> {
+    let index = 0
+    for await (const batch of parameters ?? []) {
+      yield bind(batch, index++)
+    }
+  }
+  // An array is converted whole, so a bad batch is refused before any is sent
+  const batches = await peekBatches(
+    Array.isArray(parameters) ? (parameters as RecordBatch[]).map(bind) : each()
+  )
+  return batches && encodeRecordBatchesToFlightData(batches.all, batches.schema, options)
+}
+
+/**
+ * The schema a FlightInfo carries, if it carries one this client can decode.
+ * One it can't is no reason to refuse rows that do decode, so it counts as none.
+ */
+function infoSchema({ schema }: FlightInfo): Schema | undefined {
+  try {
+    return schema.length === 0 ? undefined : decodeIpcSchema(schema)
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * Options for executing a SQL query.
  */
 export type ExecuteQueryOptions = {
@@ -130,7 +220,7 @@ export type ExecuteUpdateOptions = {
 export type UpdateResult = {
   /**
    * Number of records affected by the update.
-   * -1 indicates an unknown count.
+   * -1 indicates an unknown count: the server sent no result, or said so.
    */
   recordCount: bigint
 }
@@ -140,7 +230,8 @@ export type UpdateResult = {
  */
 export type PreparedStatement = {
   /**
-   * Opaque handle for the prepared statement on the server.
+   * Opaque handle for the prepared statement on the server. Binding query
+   * parameters replaces it when the server answers with a new one.
    */
   handle: Uint8Array
 
@@ -187,7 +278,7 @@ export type Transaction = {
  *
  * // Use prepared statements
  * const stmt = await client.prepare("SELECT * FROM users WHERE id = ?")
- * // ... bind parameters and execute ...
+ * const rows = await client.executePrepared(stmt, tableFromArrays({ id: [42] }).batches)
  * await client.closePreparedStatement(stmt)
  *
  * client.close()
@@ -263,7 +354,8 @@ export class FlightSqlClient implements AsyncDisposable {
    * Execute a SQL query and return results as an Arrow Table.
    *
    * This is a convenience method that combines getFlightInfo and doGet
-   * to fetch all query results into memory.
+   * to fetch all query results into memory. A query with no rows returns an
+   * empty Table with the result's columns.
    *
    * @param query - SQL query string
    * @param options - Query execution options
@@ -279,14 +371,16 @@ export class FlightSqlClient implements AsyncDisposable {
     query: string,
     options?: ExecuteQueryOptions
   ): Promise<Table<T>> {
-    const stream = this.queryStream(query, options)
-    return decodeFlightDataToTable(stream)
+    const call = { signal: options?.signal }
+    const flightInfo = await this.getQueryInfo(query, options)
+    return this.#readTable<T>(flightInfo, call)
   }
 
   /**
    * Execute a SQL query and return results as a stream of RecordBatches.
    *
-   * Use this for large result sets to avoid loading all data into memory.
+   * Use this for large result sets to avoid loading all data into memory: each
+   * batch is yielded as it arrives, and the next is read only when asked for.
    *
    * @param query - SQL query string
    * @param options - Query execution options
@@ -320,31 +414,8 @@ export class FlightSqlClient implements AsyncDisposable {
    * @yields FlightData messages
    */
   async *queryStream(query: string, options?: ExecuteQueryOptions): AsyncGenerator<FlightData> {
-    // Create CommandStatementQuery
-    const command = create(CommandStatementQuerySchema, {
-      query,
-      transactionId: options?.transactionId
-    })
-
-    // Serialize command to bytes (wrapped in protobuf Any)
-    const cmdBytes = packMessage(CommandStatementQuerySchema, command)
-
-    // Get flight info for the query
-    const descriptor: FlightDescriptorInput = { type: "cmd", cmd: cmdBytes }
-    const call = { signal: options?.signal }
-    const flightInfo = await this.#flight.getFlightInfo(descriptor, call)
-
-    // Fetch data from each endpoint
-    for (const endpoint of flightInfo.endpoint) {
-      if (!endpoint.ticket) {
-        continue
-      }
-
-      // Yield FlightData from this endpoint
-      for await (const data of this.#flight.doGet(endpoint.ticket, call)) {
-        yield data
-      }
-    }
+    const flightInfo = await this.getQueryInfo(query, options)
+    yield* this.#readEndpoints(flightInfo, { signal: options?.signal })
   }
 
   /**
@@ -390,34 +461,7 @@ export class FlightSqlClient implements AsyncDisposable {
 
     const cmdBytes = packMessage(CommandStatementUpdateSchema, command)
 
-    // For updates, we use DoPut with the command as descriptor
-
-    // Create empty FlightData stream with descriptor
-    async function* emptyStream(): AsyncGenerator<FlightData> {
-      yield (await Promise.resolve({
-        flightDescriptor: {
-          type: 2, // CMD
-          cmd: cmdBytes,
-          path: []
-        },
-        dataHeader: new Uint8Array(),
-        dataBody: new Uint8Array(),
-        appMetadata: new Uint8Array()
-      })) as unknown as FlightData
-    }
-
-    // Execute DoPut and collect result
-    let updateResult: DoPutUpdateResult | undefined
-    for await (const result of this.#flight.doPut(emptyStream())) {
-      // Parse the result as DoPutUpdateResult
-      if (result.appMetadata.length > 0) {
-        updateResult = fromBinary(DoPutUpdateResultSchema, result.appMetadata)
-      }
-    }
-
-    return {
-      recordCount: updateResult?.recordCount ?? -1n
-    }
+    return this.#putUpdate(withDescriptor([], { type: "cmd", cmd: cmdBytes }))
   }
 
   // ── Prepared Statements ─────────────────────────────────────────────
@@ -432,7 +476,7 @@ export class FlightSqlClient implements AsyncDisposable {
    * @example
    * ```ts
    * const stmt = await client.prepare("SELECT * FROM users WHERE id = ?")
-   * // Use executePrepared() to execute with parameters
+   * const rows = await client.executePrepared(stmt, tableFromArrays({ id: [42] }).batches)
    * await client.closePreparedStatement(stmt)
    * ```
    */
@@ -449,8 +493,8 @@ export class FlightSqlClient implements AsyncDisposable {
       type: FLIGHT_SQL_ACTIONS.CREATE_PREPARED_STATEMENT,
       body: requestBytes
     })) {
-      result = unpackMessage(ActionCreatePreparedStatementResultSchema, response.body)
-      break
+      // Read to the end: leaving early would cancel the action
+      result ??= unpackMessage(ActionCreatePreparedStatementResultSchema, response.body)
     }
 
     if (!result) {
@@ -467,50 +511,66 @@ export class FlightSqlClient implements AsyncDisposable {
   /**
    * Execute a prepared query statement and return results as a Table.
    *
-   * @param statement - Prepared statement from prepare()
+   * @param statement - Prepared statement from prepare(). Its handle is
+   * replaced if the server answers the parameters with a new one. The protocol
+   * lets that retire the old handle, so give queries that run at the same time
+   * a statement each
+   * @param parameters - Parameter values as RecordBatches, one column for each
+   * placeholder, in order. Column names don't matter, and numbers and
+   * dictionary-encoded strings are converted to the types the server declares.
+   * Without any, the statement runs with the parameters last bound to it
+   * @param options - Size cap for each parameter FlightData message
    * @returns Arrow Table containing query results
+   * @throws {FlightError} If a batch does not have one column for each
+   * parameter, or a number does not fit its parameter's integer type
+   *
+   * @example
+   * ```ts
+   * import { tableFromArrays } from "apache-arrow"
+   *
+   * const stmt = await client.prepare("SELECT * FROM users WHERE id = ?")
+   * const table = await client.executePrepared(stmt, tableFromArrays({ id: [42] }).batches)
+   * ```
    */
   async executePrepared<T extends TypeMap = TypeMap>(
-    statement: PreparedStatement
+    statement: PreparedStatement,
+    parameters?: AsyncIterable<RecordBatch> | Iterable<RecordBatch>,
+    options?: EncodeFlightDataOptions
   ): Promise<Table<T>> {
-    const stream = this.executePreparedStream(statement)
-    return decodeFlightDataToTable(stream)
+    const handle = await this.#bindParameters(statement, parameters, options)
+    return this.#readTable<T>(await this.#getPreparedInfo(handle))
   }
 
   /**
    * Execute a prepared query statement and return results as a stream.
    *
    * @param statement - Prepared statement from prepare()
+   * @param parameters - Parameter values, as for `executePrepared`
+   * @param options - Size cap for each parameter FlightData message
    * @yields FlightData messages
+   * @throws {FlightError} As `executePrepared` does
    */
-  async *executePreparedStream(statement: PreparedStatement): AsyncGenerator<FlightData> {
-    const command = create(CommandPreparedStatementQuerySchema, {
-      preparedStatementHandle: statement.handle
-    })
-
-    const cmdBytes = packMessage(CommandPreparedStatementQuerySchema, command)
-    const flightInfo = await this.#flight.getFlightInfo({ type: "cmd", cmd: cmdBytes })
-
-    for (const endpoint of flightInfo.endpoint) {
-      if (!endpoint.ticket) {
-        continue
-      }
-      for await (const data of this.#flight.doGet(endpoint.ticket)) {
-        yield data
-      }
-    }
+  async *executePreparedStream(
+    statement: PreparedStatement,
+    parameters?: AsyncIterable<RecordBatch> | Iterable<RecordBatch>,
+    options?: EncodeFlightDataOptions
+  ): AsyncGenerator<FlightData> {
+    const handle = await this.#bindParameters(statement, parameters, options)
+    yield* this.#readEndpoints(await this.#getPreparedInfo(handle))
   }
 
   /**
    * Execute a prepared update statement and return affected row count.
    *
    * @param statement - Prepared statement from prepare()
-   * @param parameters - Optional parameter values as RecordBatches
+   * @param parameters - Optional parameter values as RecordBatches, sent as
+   * they are read and converted as for `executePrepared`
    * @param options - Size cap for each parameter FlightData message
    * @returns Update result with affected row count
-   * @throws {FlightError} If a parameter batch's schema differs from the
-   * first one's, `maxFlightDataBytes` is not a positive integer, or one
-   * parameter row alone encodes to a message over it
+   * @throws {FlightError} If a batch does not have one column for each
+   * parameter, a number does not fit its parameter's integer type, a batch's
+   * schema differs from the first one's, `maxFlightDataBytes` is not a positive
+   * integer, or one parameter row alone encodes to a message over it
    */
   async executePreparedUpdate(
     statement: PreparedStatement,
@@ -523,58 +583,8 @@ export class FlightSqlClient implements AsyncDisposable {
 
     const cmdBytes = packMessage(CommandPreparedStatementUpdateSchema, command)
 
-    // If parameters provided, send them via DoPut
-    // Otherwise send empty stream
-    let dataStream: AsyncGenerator<FlightData>
-
-    if (parameters) {
-      // We need a schema to encode - for now we'll collect batches and use first batch's schema
-      const batchArray: RecordBatch[] = []
-      for await (const batch of parameters) {
-        batchArray.push(batch)
-      }
-
-      if (batchArray.length > 0) {
-        const { schema } = batchArray[0]
-        // Refused here, before the DoPut opens, so the server never sees part of them
-        checkBatchSchemas(batchArray, schema)
-
-        // Wrap encoded data with descriptor
-        async function* withDescriptor(
-          encoded: AsyncIterable<FlightData>
-        ): AsyncGenerator<FlightData> {
-          let first = true
-          for await (const data of encoded) {
-            if (first) {
-              yield {
-                ...data,
-                flightDescriptor: { type: 2, cmd: cmdBytes, path: [] }
-              } as unknown as FlightData
-              first = false
-            } else {
-              yield data
-            }
-          }
-        }
-
-        dataStream = withDescriptor(encodeRecordBatchesToFlightData(batchArray, schema, options))
-      } else {
-        dataStream = this.#createEmptyStream(cmdBytes)
-      }
-    } else {
-      dataStream = this.#createEmptyStream(cmdBytes)
-    }
-
-    let updateResult: DoPutUpdateResult | undefined
-    for await (const result of this.#flight.doPut(dataStream)) {
-      if (result.appMetadata.length > 0) {
-        updateResult = fromBinary(DoPutUpdateResultSchema, result.appMetadata)
-      }
-    }
-
-    return {
-      recordCount: updateResult?.recordCount ?? -1n
-    }
+    const encoded = await encodeParameters(statement, parameters, options)
+    return this.#putUpdate(withDescriptor(encoded ?? [], { type: "cmd", cmd: cmdBytes }))
   }
 
   /**
@@ -627,8 +637,8 @@ export class FlightSqlClient implements AsyncDisposable {
       type: FLIGHT_SQL_ACTIONS.BEGIN_TRANSACTION,
       body: requestBytes
     })) {
-      result = unpackMessage(ActionBeginTransactionResultSchema, response.body)
-      break
+      // Read to the end: leaving early would cancel the action
+      result ??= unpackMessage(ActionBeginTransactionResultSchema, response.body)
     }
 
     if (!result) {
@@ -793,28 +803,63 @@ export class FlightSqlClient implements AsyncDisposable {
   async #executeMetadataQuery<T extends TypeMap = TypeMap>(
     cmdBytes: Uint8Array
   ): Promise<Table<T>> {
-    const descriptor: FlightDescriptorInput = { type: "cmd", cmd: cmdBytes }
-    const flightInfo = await this.#flight.getFlightInfo(descriptor)
+    return this.#readTable<T>(await this.#flight.getFlightInfo({ type: "cmd", cmd: cmdBytes }))
+  }
 
-    // Collect all data from all endpoints
-    const allData: FlightData[] = []
+  /**
+   * Binds a prepared query's parameters, if there are any.
+   *
+   * @returns The handle to run the query with. The statement keeps it too, but
+   * another execution may have replaced that one by the time this query runs
+   */
+  async #bindParameters(
+    statement: PreparedStatement,
+    parameters: AsyncIterable<RecordBatch> | Iterable<RecordBatch> | undefined,
+    options: EncodeFlightDataOptions | undefined
+  ): Promise<Uint8Array> {
+    let { handle } = statement
+    const encoded = await encodeParameters(statement, parameters, options)
+    if (encoded === undefined) {
+      return handle
+    }
+    const cmd = preparedQuery(handle)
+    for await (const { appMetadata } of this.#flight.doPut(
+      withDescriptor(encoded, { type: "cmd", cmd })
+    )) {
+      // Servers that predate the result, or keep the handle, send none
+      const { preparedStatementHandle } = fromBinary(
+        DoPutPreparedStatementResultSchema,
+        appMetadata
+      )
+      handle = preparedStatementHandle ?? handle
+    }
+    statement.handle = handle
+    return handle
+  }
+
+  /** Gets the FlightInfo of a prepared query. */
+  async #getPreparedInfo(handle: Uint8Array): Promise<FlightInfo> {
+    return this.#flight.getFlightInfo({ type: "cmd", cmd: preparedQuery(handle) })
+  }
+
+  /** Reads every endpoint of a FlightInfo, one after another. */
+  async *#readEndpoints(flightInfo: FlightInfo, call?: CallOptions): AsyncGenerator<FlightData> {
     for (const endpoint of flightInfo.endpoint) {
-      if (!endpoint.ticket) {
-        continue
-      }
-      for await (const data of this.#flight.doGet(endpoint.ticket)) {
-        allData.push(data)
-      }
+      yield* this.#flight.fetchEndpoint(endpoint, call)
     }
+  }
 
-    // Convert to async iterable for decoding
-    async function* toAsyncIterable(items: FlightData[]): AsyncIterable<FlightData> {
-      for (const item of items) {
-        yield await Promise.resolve(item)
-      }
-    }
-
-    return decodeFlightDataToTable<T>(toAsyncIterable(allData))
+  /**
+   * Reads a FlightInfo's whole result. Its schema stands in for a result with
+   * no endpoints or no messages, which the protocol allows for an empty one.
+   */
+  async #readTable<T extends TypeMap>(
+    flightInfo: FlightInfo,
+    call?: CallOptions
+  ): Promise<Table<T>> {
+    return decodeFlightDataToTable<T>(this.#readEndpoints(flightInfo, call), {
+      schema: infoSchema(flightInfo)
+    })
   }
 
   /** Commits or rolls back a transaction using EndTransaction action. */
@@ -837,13 +882,13 @@ export class FlightSqlClient implements AsyncDisposable {
     }
   }
 
-  /** Creates an empty FlightData stream with only a descriptor (for updates). */
-  async *#createEmptyStream(cmdBytes: Uint8Array): AsyncGenerator<FlightData> {
-    yield await Promise.resolve({
-      flightDescriptor: { type: 2, cmd: cmdBytes, path: [] },
-      dataHeader: new Uint8Array(),
-      dataBody: new Uint8Array(),
-      appMetadata: new Uint8Array()
-    } as unknown as FlightData)
+  /** Runs an update's DoPut and reads the affected row count from its result. */
+  async #putUpdate(data: AsyncIterable<FlightData>): Promise<UpdateResult> {
+    let recordCount = -1n
+    for await (const { appMetadata } of this.#flight.doPut(data)) {
+      // No bytes at all is how protobuf encodes a count of 0
+      ;({ recordCount } = fromBinary(DoPutUpdateResultSchema, appMetadata))
+    }
+    return { recordCount }
   }
 }

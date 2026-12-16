@@ -1,23 +1,52 @@
 /**
  * Integration tests for Flight SQL transactions.
  *
- * Requires a running Arrow Flight SQL server with transaction support.
+ * Requires a running Arrow Flight SQL server. The suite is skipped on one that
+ * does not support transactions, where only the refusal is checked.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
 
-import { createFlightSqlClient, type FlightSqlClient, type Transaction } from "../../client"
-import { config, isFlightAvailable } from "./config"
+import {
+  createFlightSqlClient,
+  FlightServerError,
+  type FlightSqlClient,
+  FlightStatusCode,
+  type Transaction
+} from "../../client"
+import { config, serverAvailable } from "./config"
+import { newId, removeAddedRows, valuesOf } from "./rows"
 
-describe("Transactions Integration", () => {
+/** The error the server refuses to begin a transaction with, if it does. */
+async function transactionRefusal(): Promise<unknown> {
+  const client = createFlightSqlClient({
+    url: config.url,
+    auth: { type: "basic", credentials: config.credentials.admin }
+  })
+  try {
+    await client.authenticate()
+    await client.rollback(await client.beginTransaction())
+    return undefined
+  } catch (error) {
+    return error
+  } finally {
+    client.close()
+  }
+}
+
+const refusal = serverAvailable ? await transactionRefusal() : undefined
+const unsupported =
+  refusal instanceof FlightServerError && refusal.code === FlightStatusCode.Unimplemented
+
+describe.skipIf(!serverAvailable || !unsupported)("Transactions on a server without them", () => {
+  it("surfaces the refusal with its message", () => {
+    expect((refusal as FlightServerError).message).toContain("transactions are not supported")
+  })
+})
+
+describe.skipIf(!serverAvailable || unsupported)("Transactions Integration", () => {
   let client: FlightSqlClient
-  let available: boolean
 
   beforeAll(async () => {
-    available = await isFlightAvailable()
-    if (!available) {
-      return
-    }
-
     client = createFlightSqlClient({
       url: config.url,
       auth: {
@@ -28,10 +57,9 @@ describe("Transactions Integration", () => {
     await client.authenticate()
   })
 
-  afterAll(() => {
-    if (available) {
-      client.close()
-    }
+  afterAll(async () => {
+    await removeAddedRows(client)
+    client.close()
   })
 
   describe("beginTransaction", () => {
@@ -39,7 +67,7 @@ describe("Transactions Integration", () => {
 
     afterEach(async () => {
       // Clean up any open transaction
-      if (transaction !== null && available) {
+      if (transaction !== null) {
         try {
           await client.rollback(transaction)
         } catch {
@@ -50,26 +78,15 @@ describe("Transactions Integration", () => {
     })
 
     it("begins a transaction", async () => {
-      if (!available) {
-        return
-      }
-
       transaction = await client.beginTransaction()
 
-      expect(transaction.id).toBeDefined()
       expect(transaction.id.length).toBeGreaterThan(0)
     })
 
     it("begins multiple transactions", async () => {
-      if (!available) {
-        return
-      }
-
       const transaction1 = await client.beginTransaction()
       const transaction2 = await client.beginTransaction()
 
-      expect(transaction1.id).toBeDefined()
-      expect(transaction2.id).toBeDefined()
       // Transaction IDs should be unique
       expect(transaction1.id.toString()).not.toBe(transaction2.id.toString())
 
@@ -81,10 +98,6 @@ describe("Transactions Integration", () => {
 
   describe("commit and rollback", () => {
     it("commits a transaction", async () => {
-      if (!available) {
-        return
-      }
-
       const transaction = await client.beginTransaction()
 
       // Commit should succeed (even without executing anything)
@@ -92,65 +105,52 @@ describe("Transactions Integration", () => {
     })
 
     it("rolls back a transaction", async () => {
-      if (!available) {
-        return
-      }
-
       const transaction = await client.beginTransaction()
 
       // Rollback should succeed (even without executing anything)
       await client.rollback(transaction)
     })
 
-    it("commits a transaction with pending updates", async () => {
-      if (!available) {
-        return
-      }
-
+    it("keeps the updates of a transaction it commits", async () => {
+      const id = newId()
       const transaction = await client.beginTransaction()
 
-      // Execute updates within the transaction
-      const result1 = await client.executeUpdate(
-        `INSERT INTO ${config.tables.integers} (id, value) VALUES (997, 1)`,
+      const inserted = await client.executeUpdate(
+        `INSERT INTO ${config.tables.integers} (id, value) VALUES (${String(id)}, 1)`,
         { transactionId: transaction.id }
       )
-      expect(result1.recordCount).toBeGreaterThanOrEqual(-1n)
-
-      const result2 = await client.executeUpdate(
-        `UPDATE ${config.tables.integers} SET value = 42 WHERE id = 997`,
+      expect(inserted.recordCount).toBe(1n)
+      const updated = await client.executeUpdate(
+        `UPDATE ${config.tables.integers} SET value = 42 WHERE id = ${String(id)}`,
         { transactionId: transaction.id }
       )
-      expect(result2.recordCount).toBeGreaterThanOrEqual(-1n)
-
-      // Commit should succeed
+      expect(updated.recordCount).toBe(1n)
       await client.commit(transaction)
+
+      expect(await valuesOf(client, id)).toEqual([42n])
     })
 
-    it("rolls back a transaction with pending updates", async () => {
-      if (!available) {
-        return
-      }
-
+    it("discards the updates of a transaction it rolls back", async () => {
+      // A row of its own, so that a rollback that commits costs no fixture
+      const id = newId()
+      await client.executeUpdate(
+        `INSERT INTO ${config.tables.integers} (id, value) VALUES (${String(id)}, 1)`
+      )
       const transaction = await client.beginTransaction()
 
-      // Execute updates within the transaction
-      const result = await client.executeUpdate(
-        `DELETE FROM ${config.tables.integers} WHERE id = 1`,
+      const deleted = await client.executeUpdate(
+        `DELETE FROM ${config.tables.integers} WHERE id = ${String(id)}`,
         { transactionId: transaction.id }
       )
-      expect(result.recordCount).toBeGreaterThanOrEqual(-1n)
-
-      // Rollback should succeed and discard the pending delete
+      expect(deleted.recordCount).toBe(1n)
       await client.rollback(transaction)
+
+      expect(await valuesOf(client, id)).toEqual([1n])
     })
   })
 
   describe("query within transaction", () => {
     it("executes query within transaction", async () => {
-      if (!available) {
-        return
-      }
-
       const transaction = await client.beginTransaction()
 
       try {

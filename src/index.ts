@@ -20,7 +20,10 @@ export {
   FlightDecodeError,
   FlightError,
   FlightMessageSizeError,
+  FlightPermissionError,
   FlightServerError,
+  FlightStatusCode,
+  type FlightStatusDetail,
   FlightTimeoutError
 } from "./client/index.js"
 
@@ -30,11 +33,13 @@ export {
   createFlightDataFromIpc,
   decodeFlightDataStream,
   decodeFlightDataToTable,
+  decodeIpcSchema,
   encodeRecordBatchesToFlightData,
   encodeTableToFlightData,
   getSchemaFromFlightData,
   parseIpcMessage,
-  toJsonRows
+  toJsonRows,
+  withDescriptor
 } from "./client/index.js"
 
 // Constants
@@ -56,6 +61,8 @@ export type {
   CallOptions,
   Compression,
   DecodedFlightData,
+  DecodeFlightDataOptions,
+  DecodeTableOptions,
   EncodeFlightDataOptions,
   ExecuteQueryOptions,
   ExecuteUpdateOptions,

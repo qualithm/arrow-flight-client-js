@@ -1,0 +1,10 @@
+services:
+  sagitta:
+    image: ghcr.io/qualithm/sagitta-rs:0.19.0@sha256:8b3513b3dd172279d78c015bfafcce366c3d0dafef9184bbe4f38d2c8287da25
+    ports:
+      - "127.0.0.1:${FLIGHT_PORT:-50051}:50051"
+    environment:
+      SAGITTA_TEST_ADMIN_PASSWORD: admin123
+      SAGITTA_TEST_READER_PASSWORD: reader123
+    volumes:
+      - ./docker/sagitta.toml:/etc/sagitta/config.toml:ro

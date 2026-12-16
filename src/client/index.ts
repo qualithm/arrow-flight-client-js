@@ -11,6 +11,9 @@ export type {
 } from "./flight-sql-client.js"
 export { FlightSqlClient } from "./flight-sql-client.js"
 
+// Descriptors
+export { withDescriptor } from "./descriptor.js"
+
 // Errors
 export {
   FlightAuthError,
@@ -19,16 +22,25 @@ export {
   FlightDecodeError,
   FlightError,
   FlightMessageSizeError,
+  FlightPermissionError,
   FlightServerError,
+  FlightStatusCode,
+  type FlightStatusDetail,
   FlightTimeoutError
 } from "./errors.js"
 
 // IPC utilities
-export type { DecodedFlightData, EncodeFlightDataOptions } from "./ipc.js"
+export type {
+  DecodedFlightData,
+  DecodeFlightDataOptions,
+  DecodeTableOptions,
+  EncodeFlightDataOptions
+} from "./ipc.js"
 export {
   createFlightDataFromIpc,
   decodeFlightDataStream,
   decodeFlightDataToTable,
+  decodeIpcSchema,
   DEFAULT_MAX_FLIGHT_DATA_BYTES,
   encodeRecordBatchesToFlightData,
   encodeTableToFlightData,

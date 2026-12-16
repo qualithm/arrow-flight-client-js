@@ -3,21 +3,16 @@
  *
  * Requires a running Arrow Flight SQL server.
  */
-import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
 
-import { createFlightSqlClient, type FlightSqlClient } from "../../client"
-import { config, isFlightAvailable } from "./config"
+import { createFlightSqlClient, FlightPermissionError, type FlightSqlClient } from "../../client"
+import { config, serverAvailable } from "./config"
+import { newId, removeAddedRows, valuesOf } from "./rows"
 
-describe("Update Integration", () => {
+describe.skipIf(!serverAvailable)("Update Integration", () => {
   let client: FlightSqlClient
-  let available: boolean
 
   beforeAll(async () => {
-    available = await isFlightAvailable()
-    if (!available) {
-      return
-    }
-
     client = createFlightSqlClient({
       url: config.url,
       auth: {
@@ -29,54 +24,45 @@ describe("Update Integration", () => {
   })
 
   afterAll(() => {
-    if (available) {
-      client.close()
-    }
+    client.close()
+  })
+
+  afterEach(async () => {
+    await removeAddedRows(client)
   })
 
   describe("executeUpdate", () => {
-    it("executes INSERT statement", async () => {
-      if (!available) {
-        return
-      }
+    it("inserts, updates and deletes one row", async () => {
+      const id = newId()
+      const key = String(id)
 
-      const result = await client.executeUpdate(
-        `INSERT INTO ${config.tables.integers} (id, value) VALUES (999, 1)`
+      const inserted = await client.executeUpdate(
+        `INSERT INTO ${config.tables.integers} (id, value) VALUES (${key}, 1)`
       )
+      expect(inserted.recordCount).toBe(1n)
+      expect(await valuesOf(client, id)).toEqual([1n])
 
-      // recordCount should be -1 (unknown) or >= 0
-      expect(result.recordCount).toBeGreaterThanOrEqual(-1n)
+      const updated = await client.executeUpdate(
+        `UPDATE ${config.tables.integers} SET value = 42 WHERE id = ${key}`
+      )
+      expect(updated.recordCount).toBe(1n)
+      expect(await valuesOf(client, id)).toEqual([42n])
+
+      const deleted = await client.executeUpdate(
+        `DELETE FROM ${config.tables.integers} WHERE id = ${key}`
+      )
+      expect(deleted.recordCount).toBe(1n)
+      expect(await valuesOf(client, id)).toEqual([])
     })
 
-    it("executes UPDATE statement", async () => {
-      if (!available) {
-        return
-      }
-
+    it("counts no rows for an update that matches none", async () => {
       const result = await client.executeUpdate(
-        `UPDATE ${config.tables.integers} SET value = 42 WHERE id = 999`
+        `UPDATE ${config.tables.integers} SET value = 42 WHERE id = ${String(newId())}`
       )
-
-      expect(result.recordCount).toBeGreaterThanOrEqual(-1n)
-    })
-
-    it("executes DELETE statement", async () => {
-      if (!available) {
-        return
-      }
-
-      const result = await client.executeUpdate(
-        `DELETE FROM ${config.tables.integers} WHERE id = 999`
-      )
-
-      expect(result.recordCount).toBeGreaterThanOrEqual(-1n)
+      expect(result.recordCount).toBe(0n)
     })
 
     it("returns error for invalid SQL", async () => {
-      if (!available) {
-        return
-      }
-
       await expect(client.executeUpdate("INVALID UPDATE")).rejects.toThrow()
     })
   })
@@ -85,10 +71,6 @@ describe("Update Integration", () => {
     let readerClient: FlightSqlClient
 
     beforeAll(async () => {
-      if (!available) {
-        return
-      }
-
       readerClient = createFlightSqlClient({
         url: config.url,
         auth: {
@@ -100,21 +82,17 @@ describe("Update Integration", () => {
     })
 
     afterAll(() => {
-      if (available) {
-        readerClient.close()
-      }
+      readerClient.close()
     })
 
     it("rejects INSERT with permission error", async () => {
-      if (!available) {
-        return
-      }
-
+      const id = newId()
       await expect(
         readerClient.executeUpdate(
-          `INSERT INTO ${config.tables.integers} (id, value) VALUES (999, 1)`
+          `INSERT INTO ${config.tables.integers} (id, value) VALUES (${String(id)}, 1)`
         )
-      ).rejects.toThrow()
+      ).rejects.toBeInstanceOf(FlightPermissionError)
+      expect(await valuesOf(client, id)).toEqual([])
     })
   })
 })

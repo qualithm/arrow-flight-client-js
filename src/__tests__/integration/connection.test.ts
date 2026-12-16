@@ -9,18 +9,13 @@
  * bun test src/__tests__/integration
  * ```
  */
-import { afterEach, beforeAll, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it } from "vitest"
 
 import { createFlightClient, FlightClient } from "../../client"
-import { config, isFlightAvailable } from "./config"
+import { config, serverAvailable } from "./config"
 
-describe("FlightClient Integration", () => {
+describe.skipIf(!serverAvailable)("FlightClient Integration", () => {
   let client: FlightClient | null = null
-  let available: boolean
-
-  beforeAll(async () => {
-    available = await isFlightAvailable()
-  })
 
   afterEach(() => {
     if (client !== null) {
@@ -55,10 +50,6 @@ describe("FlightClient Integration", () => {
 
   describe("handshake", () => {
     it("performs basic auth handshake with valid credentials", async () => {
-      if (!available) {
-        return
-      }
-
       client = new FlightClient({
         url: config.url,
         auth: {
@@ -69,16 +60,11 @@ describe("FlightClient Integration", () => {
 
       const token = await client.handshake()
 
-      expect(token).toBeDefined()
       expect(token.length).toBeGreaterThan(0)
       expect(client.authenticated).toBe(true)
     })
 
     it("performs handshake with reader credentials", async () => {
-      if (!available) {
-        return
-      }
-
       client = new FlightClient({
         url: config.url,
         auth: {
@@ -89,15 +75,10 @@ describe("FlightClient Integration", () => {
 
       const token = await client.handshake()
 
-      expect(token).toBeDefined()
       expect(token.length).toBeGreaterThan(0)
     })
 
     it("rejects invalid credentials", async () => {
-      if (!available) {
-        return
-      }
-
       client = new FlightClient({
         url: config.url,
         auth: {
@@ -110,10 +91,6 @@ describe("FlightClient Integration", () => {
     })
 
     it("authenticates with basic auth via authenticate()", async () => {
-      if (!available) {
-        return
-      }
-
       client = new FlightClient({
         url: config.url,
         auth: {
@@ -124,7 +101,7 @@ describe("FlightClient Integration", () => {
 
       const token = await client.authenticate()
 
-      expect(token).toBeDefined()
+      expect(token).toMatch(/./)
       expect(client.authenticated).toBe(true)
     })
 

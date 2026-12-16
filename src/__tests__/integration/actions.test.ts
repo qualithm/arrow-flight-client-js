@@ -6,19 +6,13 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
 import { createFlightClient, type FlightClient } from "../../client"
-import type { ActionType, Result } from "../../gen/arrow/flight/Flight_pb"
-import { config, isFlightAvailable } from "./config"
+import type { Result } from "../../gen/arrow/flight/Flight_pb"
+import { config, serverAvailable } from "./config"
 
-describe("Actions Integration", () => {
+describe.skipIf(!serverAvailable)("Actions Integration", () => {
   let client: FlightClient
-  let available: boolean
 
   beforeAll(async () => {
-    available = await isFlightAvailable()
-    if (!available) {
-      return
-    }
-
     client = createFlightClient({
       url: config.url,
       auth: {
@@ -30,47 +24,22 @@ describe("Actions Integration", () => {
   })
 
   afterAll(() => {
-    if (available) {
-      client.close()
-    }
+    client.close()
   })
 
   describe("listActions", () => {
-    it("lists available actions", async () => {
-      if (!available) {
-        return
+    it("lists the server's actions with their descriptions", async () => {
+      const descriptions = new Map<string, string>()
+      for await (const { type, description } of client.listActions()) {
+        descriptions.set(type, description)
       }
-
-      const actions: ActionType[] = []
-
-      for await (const action of client.listActions()) {
-        actions.push(action)
-      }
-
-      // Server should have at least some actions
-      expect(actions.length).toBeGreaterThan(0)
-    })
-
-    it("returns action descriptions", async () => {
-      if (!available) {
-        return
-      }
-
-      for await (const action of client.listActions()) {
-        expect(action.type).toBeDefined()
-        expect(action.type.length).toBeGreaterThan(0)
-        // Description may be empty but should be defined
-        expect(action.description).toBeDefined()
-      }
+      expect([...descriptions.keys()]).toEqual(expect.arrayContaining(["healthcheck", "echo"]))
+      expect(descriptions.get("healthcheck")).not.toBe("")
     })
   })
 
   describe("doAction", () => {
     it("executes healthcheck action", async () => {
-      if (!available) {
-        return
-      }
-
       const results: Result[] = []
 
       for await (const result of client.doAction({
@@ -88,10 +57,6 @@ describe("Actions Integration", () => {
     })
 
     it("executes echo action", async () => {
-      if (!available) {
-        return
-      }
-
       const testPayload = new TextEncoder().encode("Hello, Flight!")
       const results: Result[] = []
 
@@ -108,10 +73,6 @@ describe("Actions Integration", () => {
     })
 
     it("error action returns error", async () => {
-      if (!available) {
-        return
-      }
-
       await expect(
         (async () => {
           for await (const _ of client.doAction({
@@ -125,10 +86,6 @@ describe("Actions Integration", () => {
     })
 
     it("returns error for unknown action", async () => {
-      if (!available) {
-        return
-      }
-
       await expect(
         (async () => {
           for await (const _ of client.doAction({

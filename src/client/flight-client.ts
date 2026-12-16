@@ -8,8 +8,7 @@ import {
   type ActionType,
   BasicAuthSchema,
   type FlightData,
-  type FlightDescriptor,
-  FlightDescriptorSchema,
+  type FlightEndpoint,
   type FlightInfo,
   FlightService,
   type HandshakeResponse,
@@ -18,18 +17,24 @@ import {
   type Result,
   type SchemaResult
 } from "../gen/arrow/flight/Flight_pb.js"
+import { toFlightDescriptor } from "./descriptor.js"
 import {
   FlightAuthError,
   FlightCancelledError,
   FlightConnectionError,
   FlightError,
   FlightMessageSizeError,
+  FlightPermissionError,
   FlightServerError,
+  FlightStatusCode,
+  type FlightStatusDetail,
   FlightTimeoutError
 } from "./errors.js"
-import { WindowedSessionManager } from "./session-manager.js"
+import { endpointUrls } from "./locations.js"
+import { ClientSessionManager } from "./session-manager.js"
 import {
   type AuthOptions,
+  type AuthProvider,
   type CallOptions,
   type FlightAction,
   type FlightClientOptions,
@@ -76,45 +81,143 @@ function assertWindowSize(name: string, value: number): void {
   }
 }
 
-/**
- * Render a ConnectRPC error code as the canonical lowercase wire name
- * (Code.NotFound → "not_found"), so FlightServerError.code stays readable now
- * that ConnectError carries the numeric Code enum rather than a string.
- */
-function connectCodeName(code: unknown): string {
-  if (typeof code === "number") {
-    const name = (Code as Record<number, string | undefined>)[code]
-    if (name !== undefined) {
-      return (
-        name[0].toLowerCase() + name.substring(1).replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`)
-      )
-    }
-  }
-  return String(code)
+/** The gRPC name of each ConnectRPC code, which spells one of them differently. */
+const STATUS_CODES: Record<Code, FlightStatusCode> = {
+  [Code.Canceled]: FlightStatusCode.Cancelled,
+  [Code.Unknown]: FlightStatusCode.Unknown,
+  [Code.InvalidArgument]: FlightStatusCode.InvalidArgument,
+  [Code.DeadlineExceeded]: FlightStatusCode.DeadlineExceeded,
+  [Code.NotFound]: FlightStatusCode.NotFound,
+  [Code.AlreadyExists]: FlightStatusCode.AlreadyExists,
+  [Code.PermissionDenied]: FlightStatusCode.PermissionDenied,
+  [Code.ResourceExhausted]: FlightStatusCode.ResourceExhausted,
+  [Code.FailedPrecondition]: FlightStatusCode.FailedPrecondition,
+  [Code.Aborted]: FlightStatusCode.Aborted,
+  [Code.OutOfRange]: FlightStatusCode.OutOfRange,
+  [Code.Unimplemented]: FlightStatusCode.Unimplemented,
+  [Code.Internal]: FlightStatusCode.Internal,
+  [Code.Unavailable]: FlightStatusCode.Unavailable,
+  [Code.DataLoss]: FlightStatusCode.DataLoss,
+  [Code.Unauthenticated]: FlightStatusCode.Unauthenticated
+}
+
+/** The details a server attached to an error, without any set locally to be sent. */
+function statusDetails({ details }: ConnectError): FlightStatusDetail[] {
+  return details.flatMap((detail) =>
+    "type" in detail ? [{ type: detail.type, value: detail.value }] : []
+  )
 }
 
 /** Node error codes that mean the connection itself was lost or refused. */
 const CONNECTION_LOSS_CODES = new Set(["ECONNRESET", "ECONNREFUSED", "EPIPE"])
 
-/**
- * Whether an aborted call's cause chain shows the connection dropped (a reset
- * socket or a refused stream) rather than a server-chosen abort.
- */
-function isConnectionLoss(error: unknown): boolean {
-  const seen = new Set<unknown>()
+/** The errors in a cause chain, outermost first. */
+function causeChain(error: unknown): (Error & { code?: unknown })[] {
+  const chain: Error[] = []
   let current = error
-  while (current instanceof Error && !seen.has(current)) {
-    seen.add(current)
-    const { code } = current as Error & { code?: unknown }
-    if (typeof code === "string" && CONNECTION_LOSS_CODES.has(code)) {
-      return true
-    }
-    if (current.message.includes("REFUSED_STREAM")) {
-      return true
-    }
+  while (current instanceof Error && !chain.includes(current)) {
+    chain.push(current)
     current = current.cause
   }
-  return false
+  return chain
+}
+
+/** Whether an aborted call's cause chain shows a reset or refused socket rather than a server-chosen abort. */
+function isConnectionLoss(error: unknown): boolean {
+  return causeChain(error).some(
+    ({ code }) => typeof code === "string" && CONNECTION_LOSS_CODES.has(code)
+  )
+}
+
+/**
+ * Whether the server refused a call's stream. HTTP/2 guarantees it did no work
+ * on one (RFC 9113, section 8.7), so the call is safe to send again.
+ */
+function isRefusedStream(error: unknown): boolean {
+  return causeChain(error).some(({ message }) =>
+    /error code (NGHTTP2_)?REFUSED_STREAM/.test(message)
+  )
+}
+
+/** Runs a unary call, sending it once more if the server refuses its stream. */
+async function resendRefused<T>(call: () => Promise<T>): Promise<T> {
+  try {
+    return await call()
+  } catch (error) {
+    if (!isRefusedStream(error)) {
+      throw error
+    }
+    return call()
+  }
+}
+
+/** Runs a server-streaming call, sending it once more if the server refuses its stream. */
+async function* resendRefusedStream<T>(start: () => AsyncIterable<T>): AsyncGenerator<T> {
+  let yielded = false
+  try {
+    for await (const item of start()) {
+      yielded = true
+      yield item
+    }
+    return
+  } catch (error) {
+    if (yielded || !isRefusedStream(error)) {
+      throw error
+    }
+  }
+  yield* start()
+}
+
+/**
+ * Passes on `source`'s items, noting the error if reading it fails. Connect
+ * reports such a failure as an internal error of the call.
+ */
+function trackFailure<T>(source: AsyncIterable<T>): {
+  items: AsyncIterable<T>
+  failure: () => { error: unknown } | undefined
+} {
+  let failure: { error: unknown } | undefined
+  async function* items(): AsyncGenerator<T> {
+    const iterator = source[Symbol.asyncIterator]()
+    let open = true
+    try {
+      for (;;) {
+        let result: IteratorResult<T>
+        try {
+          result = await iterator.next()
+        } catch (error) {
+          open = false
+          failure = { error }
+          throw error
+        }
+        if (result.done === true) {
+          open = false
+          return
+        }
+        yield result.value
+      }
+    } finally {
+      if (open) {
+        await iterator.return?.()
+      }
+    }
+  }
+  return { items: items(), failure: () => failure }
+}
+
+/** The token bearer credentials carry, if they are bearer credentials with one. */
+function bearerToken(auth: AuthOptions | undefined): string | undefined {
+  return auth?.type === "bearer" && auth.token !== "" ? auth.token : undefined
+}
+
+/** The authorization header value for a bearer token. */
+function bearerHeader(token: string | undefined): string | undefined {
+  return token === undefined ? undefined : `Bearer ${token}`
+}
+
+/** The bearer token a server sent in its response headers, if it sent one. */
+function responseToken(headers: Headers): string | undefined {
+  return /^Bearer +(\S+)$/i.exec(headers.get("authorization") ?? "")?.[1]
 }
 
 /** A rejection from `authProvider`, kept apart so each caller can name its own operation. */
@@ -145,15 +248,21 @@ class CredentialProviderFailure extends Error {
 export class FlightClient implements AsyncDisposable {
   readonly #options: ResolvedFlightClientOptions
   readonly #client: Client<typeof FlightService>
-  readonly #sessionManager: WindowedSessionManager
+  readonly #sessionManager: ClientSessionManager
   /** Aborted by `close()`; every call's signal derives from it. */
   readonly #lifetime = new AbortController()
   #authenticated = false
   #authToken: string | undefined
-  /** Credentials most recently resolved from `authProvider`, if configured. */
+  /** Resolves credentials: `authProvider`, or static basic auth, which needs a handshake too. */
+  readonly #authProvider: AuthProvider | undefined
+  /** Credentials most recently resolved from `#authProvider`, if there is one. */
   #currentAuth: AuthOptions | undefined
+  /** Counts the times credentials came into force, to tell which ones a call was sent with. */
+  #authGeneration = 0
   /** Coalesces concurrent refreshes so a burst of rejections triggers one handshake. */
   #refreshInFlight: Promise<string | undefined> | undefined
+  /** A client for each other server an endpoint was fetched from, by URL. */
+  readonly #locations = new Map<string, FlightClient>()
 
   /**
    * @param options - Client configuration
@@ -163,6 +272,8 @@ export class FlightClient implements AsyncDisposable {
    */
   constructor(options: FlightClientOptions) {
     this.#options = resolveOptions(options)
+    const { auth, authProvider } = this.#options
+    this.#authProvider = authProvider ?? (auth?.type === "basic" ? () => auth : undefined)
 
     // Over a cleartext URL the TLS options would be ignored and credentials sent in plaintext
     if (this.#options.tls !== undefined && !/^https:\/\//i.test(this.#options.url)) {
@@ -174,7 +285,7 @@ export class FlightClient implements AsyncDisposable {
     assertWindowSize("connectionWindowBytes", this.#options.connectionWindowBytes)
     assertWindowSize("streamWindowBytes", this.#options.streamWindowBytes)
 
-    this.#sessionManager = new WindowedSessionManager(
+    this.#sessionManager = new ClientSessionManager(
       this.#options.url,
       {
         pingIntervalMs: this.#options.pingIntervalMs,
@@ -234,6 +345,9 @@ export class FlightClient implements AsyncDisposable {
     }
     this.#lifetime.abort(new ConnectError("client is closed", Code.Canceled))
     this.#sessionManager.close()
+    for (const client of this.#locations.values()) {
+      client.close()
+    }
   }
 
   /** Closes the client when an `await using` scope ends. */
@@ -245,27 +359,51 @@ export class FlightClient implements AsyncDisposable {
   /**
    * Perform Flight Handshake authentication.
    *
-   * This method is automatically called for clients configured with `auth: { type: "basic" }`.
-   * For custom handshake payloads, call this method directly with raw bytes.
+   * A client with basic credentials runs this itself before its first call, and
+   * again when the server rejects its session as unauthenticated. Call it
+   * directly only to send a custom handshake payload.
    *
-   * @param payload - Raw handshake payload (defaults to BasicAuth if auth.type is "basic")
+   * @param payload - Raw handshake payload. By default, basic credentials are
+   * sent both as a BasicAuth payload and in an `authorization: Basic` header
    * @param options - Per-call signal and deadline; the deadline defaults to `timeoutMs`
-   * @returns The authentication token from the server
+   * @returns The session token: the bearer token in the response's
+   * `authorization` header if there is one, else the response payload
    * @throws {FlightTimeoutError} If the deadline passes first
    */
   async handshake(payload?: Uint8Array, options?: CallOptions): Promise<string> {
     this.#assertOpen()
+    const token = await this.#requestSessionToken(this.#effectiveAuth(), payload, options)
+    this.#authToken = token
+    this.#authenticated = true
+    if (this.#options.authProvider === undefined) {
+      // This session stands in for the one the first call would open
+      this.#currentAuth = this.#options.auth
+      this.#authGeneration++
+    }
+    return token
+  }
+
+  /**
+   * Runs the Handshake RPC and returns the session token, leaving the
+   * credentials in force as they are.
+   *
+   * @param auth - The credentials to present
+   * @param payload - Raw handshake payload, else built from basic credentials
+   */
+  async #requestSessionToken(
+    auth: AuthOptions | undefined,
+    payload?: Uint8Array,
+    options?: CallOptions
+  ): Promise<string> {
     const call = this.#callOptions(options, this.#options.timeoutMs)
 
-    // Use provided payload or build from basic auth credentials
     let handshakePayload = payload
-    const auth = this.#effectiveAuth()
+    let authorization = bearerHeader(bearerToken(auth))
     if (!handshakePayload && auth?.type === "basic") {
-      const basicAuth = create(BasicAuthSchema, {
-        username: auth.credentials.username,
-        password: auth.credentials.password
-      })
-      handshakePayload = toBinary(BasicAuthSchema, basicAuth)
+      // Servers read the credentials from either place, so send both
+      const { username, password } = auth.credentials
+      handshakePayload = toBinary(BasicAuthSchema, create(BasicAuthSchema, { username, password }))
+      authorization = `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`
     }
 
     if (!handshakePayload) {
@@ -288,9 +426,13 @@ export class FlightClient implements AsyncDisposable {
       }
 
       // The session token is what this handshake replaces, so never present it
+      let headerToken: string | undefined
       const stream = this.#client.handshake(requests(), {
         ...call,
-        headers: this.#getRequestHeaders({ includeSessionToken: false })
+        headers: this.#headersWithAuthorization(authorization),
+        onHeader: (headers) => {
+          headerToken = responseToken(headers)
+        }
       })
 
       let response: HandshakeResponse | undefined
@@ -299,16 +441,14 @@ export class FlightClient implements AsyncDisposable {
         break // Only need first response
       }
 
+      // A server that puts the token in the header may send a placeholder payload, or no message
+      if (headerToken !== undefined) {
+        return headerToken
+      }
       if (!response) {
         throw new FlightAuthError("handshake failed: no response from server")
       }
-
-      // Extract token from response payload (typically Bearer token)
-      const token = new TextDecoder().decode(response.payload)
-      this.#authToken = token
-      this.#authenticated = true
-
-      return token
+      return new TextDecoder().decode(response.payload)
     } catch (error) {
       if (FlightError.isError(error)) {
         throw error
@@ -320,8 +460,10 @@ export class FlightClient implements AsyncDisposable {
   /**
    * Authenticate with the server using configured credentials.
    *
-   * For basic auth, this calls the Handshake RPC.
-   * For bearer auth, no action is needed (token is sent in headers).
+   * Calls authenticate themselves, so this is only needed to check credentials
+   * early or to replace a session before it expires. For basic auth, it calls
+   * the Handshake RPC. For bearer auth, no action is needed (token is sent in
+   * headers).
    *
    * When an `authProvider` is configured, this re-resolves credentials through
    * it, so callers who know a credential has rotated can adopt it eagerly
@@ -333,12 +475,8 @@ export class FlightClient implements AsyncDisposable {
   async authenticate(): Promise<string | undefined> {
     this.#assertOpen()
 
-    if (this.#options.authProvider !== undefined) {
+    if (this.#authProvider !== undefined) {
       return this.#refreshAuth("authenticate")
-    }
-
-    if (this.#options.auth?.type === "basic") {
-      return this.handshake()
     }
 
     if (this.#options.auth?.type === "bearer") {
@@ -367,9 +505,9 @@ export class FlightClient implements AsyncDisposable {
     return this.#withReauth(
       "getFlightInfo",
       async () =>
-        this.#client.getFlightInfo(this.#toFlightDescriptor(descriptor), {
+        this.#client.getFlightInfo(toFlightDescriptor(descriptor), {
           ...call,
-          headers: this.#getRequestHeaders()
+          ...this.#requestAuth()
         }),
       call.timeoutMs
     )
@@ -392,9 +530,9 @@ export class FlightClient implements AsyncDisposable {
     return this.#withReauth(
       "pollFlightInfo",
       async () =>
-        this.#client.pollFlightInfo(this.#toFlightDescriptor(descriptor), {
+        this.#client.pollFlightInfo(toFlightDescriptor(descriptor), {
           ...call,
-          headers: this.#getRequestHeaders()
+          ...this.#requestAuth()
         }),
       call.timeoutMs
     )
@@ -414,9 +552,9 @@ export class FlightClient implements AsyncDisposable {
     return this.#withReauth(
       "getSchema",
       async () =>
-        this.#client.getSchema(this.#toFlightDescriptor(descriptor), {
+        this.#client.getSchema(toFlightDescriptor(descriptor), {
           ...call,
-          headers: this.#getRequestHeaders()
+          ...this.#requestAuth()
         }),
       call.timeoutMs
     )
@@ -437,7 +575,7 @@ export class FlightClient implements AsyncDisposable {
       () =>
         this.#client.listFlights(
           { expression: criteria?.expression ?? new Uint8Array() },
-          { ...call, headers: this.#getRequestHeaders() }
+          { ...call, ...this.#requestAuth() }
         ),
       call.timeoutMs
     )
@@ -454,7 +592,7 @@ export class FlightClient implements AsyncDisposable {
     const call = this.#callOptions(options)
     yield* this.#streamWithReauth(
       "listActions",
-      () => this.#client.listActions({}, { ...call, headers: this.#getRequestHeaders() }),
+      () => this.#client.listActions({}, { ...call, ...this.#requestAuth() }),
       call.timeoutMs
     )
   }
@@ -474,7 +612,7 @@ export class FlightClient implements AsyncDisposable {
       () =>
         this.#client.doAction(
           { type: action.type, body: action.body ?? new Uint8Array() },
-          { ...call, headers: this.#getRequestHeaders() }
+          { ...call, ...this.#requestAuth() }
         ),
       call.timeoutMs
     )
@@ -507,9 +645,78 @@ export class FlightClient implements AsyncDisposable {
     const call = this.#callOptions(options)
     yield* this.#streamWithReauth(
       "doGet",
-      () => this.#client.doGet(ticket, { ...call, headers: this.#getRequestHeaders() }),
+      () => this.#client.doGet(ticket, { ...call, ...this.#requestAuth() }),
       call.timeoutMs
     )
+  }
+
+  /**
+   * Retrieve the data of one endpoint of a `FlightInfo`, from the server that
+   * holds it.
+   *
+   * An endpoint that names no location, or asks to reuse the connection, is
+   * fetched from this client's server. For any other, the client opens a
+   * connection to the named server, with this client's authentication, headers
+   * and TLS options, and keeps it for later endpoints until `close()`. Where an
+   * endpoint names several locations, the next is tried when one fails before
+   * it has sent any data.
+   *
+   * @param endpoint - An endpoint from `FlightInfo.endpoint`. One with no
+   * ticket yields nothing
+   * @param options - Per-call signal and deadline; no deadline by default
+   * @yields FlightData messages
+   * @throws {FlightError} If none of the locations is one the client supports:
+   * `grpc`, `grpc+tcp` or `grpc+tls`, and only `grpc+tls` when this client's own
+   * connection is encrypted
+   *
+   * @example
+   * ```ts
+   * const info = await client.getFlightInfo(descriptor)
+   * for (const endpoint of info.endpoint) {
+   *   for await (const batch of decodeFlightDataStream(client.fetchEndpoint(endpoint))) {
+   *     console.log(batch.numRows)
+   *   }
+   * }
+   * ```
+   */
+  async *fetchEndpoint(endpoint: FlightEndpoint, options?: CallOptions): AsyncIterable<FlightData> {
+    this.#assertOpen()
+    const urls = endpointUrls(endpoint, this.url)
+    const { ticket } = endpoint
+    if (ticket === undefined) {
+      return
+    }
+    for (const [index, url] of urls.entries()) {
+      let started = false
+      try {
+        for await (const data of this.#clientAt(url).doGet(ticket, options)) {
+          started = true
+          yield data
+        }
+        return
+      } catch (error) {
+        const stopped = FlightCancelledError.isError(error) || FlightTimeoutError.isError(error)
+        if (started || stopped || index === urls.length - 1) {
+          throw error
+        }
+      }
+    }
+  }
+
+  /** The client for a server: this one for its own URL, else one that shares its options. */
+  #clientAt(url: string): FlightClient {
+    const { origin } = new URL(url)
+    if (origin === new URL(this.url).origin) {
+      return this
+    }
+    const existing = this.#locations.get(origin)
+    if (existing !== undefined) {
+      return existing
+    }
+    this.#assertOpen()
+    const client = new FlightClient({ ...this.#options, url })
+    this.#locations.set(origin, client)
+    return client
   }
 
   /**
@@ -520,31 +727,27 @@ export class FlightClient implements AsyncDisposable {
    * - `encodeRecordBatchesToFlightData()` - encode RecordBatch stream
    * - `encodeTableToFlightData()` - encode a Table
    *
-   * @param data - Async iterable of FlightData messages to upload (include descriptor in first message)
+   * If `data` throws, the upload is reset without being ended, so the server
+   * cannot take it for a complete one, and the call rejects with the error
+   * `data` threw.
+   *
+   * @param data - Async iterable of FlightData messages to upload, the first carrying the descriptor
+   * (see `withDescriptor`)
    * @param options - Per-call signal and deadline; no deadline by default
    * @yields PutResult messages from the server
+   * @throws {FlightAuthError} If the server rejects the credentials. The upload
+   * is not replayed, but basic credentials and an `authProvider`'s have been
+   * refreshed by then, so the caller can upload again at once.
    *
    * @example
    * ```ts
-   * import { encodeTableToFlightData } from "@qualithm/arrow-flight-client"
+   * import { encodeTableToFlightData, withDescriptor } from "@qualithm/arrow-flight-client"
    *
-   * const descriptor = { type: "path", path: ["my", "table"] }
-   * const flightData = encodeTableToFlightData(table)
-   *
-   * // Add descriptor to first message
-   * async function* withDescriptor() {
-   *   let first = true
-   *   for await (const data of flightData) {
-   *     if (first) {
-   *       yield { ...data, flightDescriptor: descriptor }
-   *       first = false
-   *     } else {
-   *       yield data
-   *     }
-   *   }
-   * }
-   *
-   * for await (const result of client.doPut(withDescriptor())) {
+   * const upload = withDescriptor(encodeTableToFlightData(table), {
+   *   type: "path",
+   *   path: ["my", "table"]
+   * })
+   * for await (const result of client.doPut(upload)) {
    *   console.log("Server acknowledged:", result.appMetadata)
    * }
    * ```
@@ -552,19 +755,29 @@ export class FlightClient implements AsyncDisposable {
   async *doPut(data: AsyncIterable<FlightData>, options?: CallOptions): AsyncIterable<PutResult> {
     this.#assertOpen()
     const call = this.#callOptions(options)
-    // No re-auth retry here: the caller's stream has already been partly drained
-    // by the time a rejection arrives, and it cannot be replayed.
     await this.#ensureAuth("doPut")
+    const generation = this.#authGeneration
+    const input = trackFailure(data)
     try {
-      const stream = this.#client.doPut(data, {
+      const stream = this.#client.doPut(input.items, {
         ...call,
-        headers: this.#getRequestHeaders()
+        ...this.#requestAuth()
       })
       for await (const result of stream) {
         yield result
       }
     } catch (error) {
-      throw this.#wrapError(error, "doPut", call.timeoutMs)
+      const failure = input.failure()
+      if (failure !== undefined) {
+        throw failure.error
+      }
+      const wrapped = this.#wrapError(error, "doPut", call.timeoutMs)
+      // Refreshed for the caller's next upload, but not replayed: the stream has
+      // already been partly drained by the time a rejection arrives
+      if (this.#canReauth(wrapped)) {
+        await this.#refreshRejectedAuth("doPut", generation)
+      }
+      throw wrapped
     }
   }
 
@@ -595,14 +808,6 @@ export class FlightClient implements AsyncDisposable {
     if (this.closed) {
       throw new FlightCancelledError("client is closed")
     }
-  }
-
-  /** Converts a FlightDescriptorInput to the proto FlightDescriptor format. */
-  #toFlightDescriptor(input: FlightDescriptorInput): FlightDescriptor {
-    if (input.type === "path") {
-      return create(FlightDescriptorSchema, { type: 1, path: input.path }) // PATH = 1
-    }
-    return create(FlightDescriptorSchema, { type: 2, cmd: input.cmd }) // CMD = 2
   }
 
   /** Builds Node.js HTTP/2 options: the per-stream receive window and TLS configuration. */
@@ -638,30 +843,37 @@ export class FlightClient implements AsyncDisposable {
     return nodeOptions
   }
 
-  /** Returns headers for requests, with the authorization value resolved for this call. */
-  #getRequestHeaders({ includeSessionToken = true } = {}): Record<string, string> {
-    const headers: Record<string, string> = { ...this.#options.headers }
+  /**
+   * The headers for one call, with the authorization value resolved for it, and
+   * the callback that adopts a token the server rotates to in its response.
+   */
+  #requestAuth(): { headers: Record<string, string>; onHeader: (headers: Headers) => void } {
+    // The handshake session token, else the credentials in force
+    const session = this.#authToken === "" ? undefined : this.#authToken
+    const token = session ?? bearerToken(this.#effectiveAuth())
+    const generation = this.#authGeneration
+    return {
+      headers: this.#headersWithAuthorization(bearerHeader(token)),
+      onHeader: (headers) => {
+        const rotated = responseToken(headers)
+        // Only in exchange for a token, and never over credentials refreshed since the call
+        if (rotated !== undefined && token !== undefined && generation === this.#authGeneration) {
+          this.#authToken = rotated
+        }
+      }
+    }
+  }
 
-    const token = this.#requestToken(includeSessionToken)
-    if (token === undefined) {
+  /** The configured headers, with `authorization` in place of any they hold. */
+  #headersWithAuthorization(authorization: string | undefined): Record<string, string> {
+    const headers: Record<string, string> = { ...this.#options.headers }
+    if (authorization === undefined) {
       return headers
     }
 
     // Header names are case-insensitive; a second key of another case would be joined into one value
     const rest = Object.entries(headers).filter(([name]) => name.toLowerCase() !== "authorization")
-    return { ...Object.fromEntries(rest), Authorization: `Bearer ${token}` }
-  }
-
-  /** The bearer token for a request: the handshake session token, else the credentials in force. */
-  #requestToken(includeSessionToken: boolean): string | undefined {
-    if (includeSessionToken && this.#authToken !== undefined && this.#authToken !== "") {
-      return this.#authToken
-    }
-    const auth = this.#effectiveAuth()
-    if (auth?.type === "bearer" && auth.token !== "") {
-      return auth.token
-    }
-    return undefined
+    return { ...Object.fromEntries(rest), Authorization: authorization }
   }
 
   /** The credentials in force: provider-resolved if available, else static config. */
@@ -669,9 +881,13 @@ export class FlightClient implements AsyncDisposable {
     return this.#currentAuth ?? this.#options.auth
   }
 
-  /** Resolves credentials before the first request, so it isn't spent on a rejection. */
+  /**
+   * Resolves credentials before the first request, so it isn't spent on a
+   * rejection. Calls made while they resolve join that resolve and wait for it;
+   * after a failed one, the next call resolves again.
+   */
   async #ensureAuth(operation: string): Promise<void> {
-    if (this.#options.authProvider === undefined || this.#currentAuth !== undefined) {
+    if (this.#authProvider === undefined || this.#currentAuth !== undefined) {
       return
     }
     await this.#refreshAuth(operation)
@@ -698,9 +914,19 @@ export class FlightClient implements AsyncDisposable {
     }
   }
 
+  /**
+   * Refreshes the credentials a rejected call was sent with, unless another
+   * call's rejection already has.
+   */
+  async #refreshRejectedAuth(operation: string, generation: number): Promise<void> {
+    if (generation === this.#authGeneration) {
+      await this.#refreshAuth(operation)
+    }
+  }
+
   /** Calls the provider and applies the credentials it returns. */
   async #resolveFromProvider(): Promise<string | undefined> {
-    const provider = this.#options.authProvider
+    const provider = this.#authProvider
     if (provider === undefined) {
       return undefined
     }
@@ -711,28 +937,21 @@ export class FlightClient implements AsyncDisposable {
     } catch (error) {
       throw new CredentialProviderFailure(error)
     }
+
+    // Nothing changes until the handshake succeeds: requests sent during a
+    // refresh keep the previous session token, and a first handshake that fails
+    // leaves no credentials in force, so the next call resolves them again
+    const sessionToken = auth.type === "basic" ? await this.#requestSessionToken(auth) : undefined
     this.#currentAuth = auth
-
-    // Requests sent while the handshake runs keep the previous session token;
-    // clearing it first would send them with no credentials at all
-    if (auth.type === "basic") {
-      return this.handshake()
-    }
-
-    this.#authToken = undefined
-
-    if (auth.type === "bearer") {
-      this.#authenticated = true
-      return auth.token
-    }
-
-    this.#authenticated = false
-    return undefined
+    this.#authToken = sessionToken
+    this.#authenticated = auth.type !== "none"
+    this.#authGeneration++
+    return sessionToken ?? bearerToken(auth)
   }
 
   /** Whether a failed call is worth retrying with freshly resolved credentials. */
   #canReauth(error: FlightError): boolean {
-    return this.#options.authProvider !== undefined && FlightAuthError.isError(error)
+    return this.#authProvider !== undefined && FlightAuthError.isError(error)
   }
 
   /** Runs a unary call, retrying once with fresh credentials if the server rejects it. */
@@ -742,19 +961,20 @@ export class FlightClient implements AsyncDisposable {
     timeoutMs: number | undefined
   ): Promise<T> {
     await this.#ensureAuth(operation)
+    const generation = this.#authGeneration
 
     try {
-      return await call()
+      return await resendRefused(call)
     } catch (error) {
       const wrapped = this.#wrapError(error, operation, timeoutMs)
       if (!this.#canReauth(wrapped)) {
         throw wrapped
       }
-      await this.#refreshAuth(operation)
+      await this.#refreshRejectedAuth(operation, generation)
     }
 
     try {
-      return await call()
+      return await resendRefused(call)
     } catch (error) {
       throw this.#wrapError(error, operation, timeoutMs)
     }
@@ -766,7 +986,8 @@ export class FlightClient implements AsyncDisposable {
    *
    * Only retries when the rejection arrives before any message, since a
    * consumer that has already seen part of a stream would otherwise see the
-   * opening messages twice.
+   * opening messages twice. A later rejection still refreshes the credentials
+   * for the next call.
    */
   async *#streamWithReauth<T>(
     operation: string,
@@ -774,26 +995,28 @@ export class FlightClient implements AsyncDisposable {
     timeoutMs: number | undefined
   ): AsyncIterable<T> {
     await this.#ensureAuth(operation)
+    const generation = this.#authGeneration
 
     let yielded = false
     try {
-      for await (const item of start()) {
+      for await (const item of resendRefusedStream(start)) {
         yielded = true
         yield item
       }
       return
     } catch (error) {
       const wrapped = this.#wrapError(error, operation, timeoutMs)
-      if (yielded || !this.#canReauth(wrapped)) {
+      if (!this.#canReauth(wrapped)) {
         throw wrapped
       }
-      await this.#refreshAuth(operation)
+      await this.#refreshRejectedAuth(operation, generation)
+      if (yielded) {
+        throw wrapped
+      }
     }
 
     try {
-      for await (const item of start()) {
-        yield item
-      }
+      yield* resendRefusedStream(start)
     } catch (error) {
       throw this.#wrapError(error, operation, timeoutMs)
     }
@@ -805,25 +1028,26 @@ export class FlightClient implements AsyncDisposable {
    * matching FlightError subclass, or returns undefined for a server status.
    */
   #wrapTransportError(
-    error: Error & { code: unknown },
+    error: ConnectError,
     operation: string,
     timeoutMs: number | undefined
   ): FlightError | undefined {
     const message = `${operation} failed: ${error.message}`
-    switch (error.code) {
-      case Code.Unavailable:
-        return new FlightConnectionError(message, this.#options.url, error)
-      case Code.Aborted:
-        return isConnectionLoss(error)
-          ? new FlightConnectionError(message, this.#options.url, error)
-          : undefined
-      case Code.DeadlineExceeded:
-        return new FlightTimeoutError(message, timeoutMs ?? 0, error)
-      case Code.Canceled:
-        return new FlightCancelledError(message, error)
-      default:
-        return undefined
+    const { code } = error
+    if (
+      code === Code.Unavailable ||
+      (code === Code.Aborted && isConnectionLoss(error)) ||
+      isRefusedStream(error)
+    ) {
+      return new FlightConnectionError(message, this.#options.url, error)
     }
+    if (code === Code.DeadlineExceeded) {
+      return new FlightTimeoutError(message, timeoutMs ?? 0, error)
+    }
+    if (code === Code.Canceled) {
+      return new FlightCancelledError(message, error)
+    }
+    return undefined
   }
 
   /**
@@ -836,29 +1060,23 @@ export class FlightClient implements AsyncDisposable {
       return error
     }
 
-    // Handle ConnectRPC errors
-    if (error instanceof Error && "code" in error) {
-      // ConnectError carries the numeric Code enum (Code.Unauthenticated is 16),
-      // never the uppercase name — comparing against "UNAUTHENTICATED" never
-      // matches and silently disables the auth-rejection re-handshake.
-      const connectError = error as Error & { code: unknown; rawMessage?: string }
-
-      // Check for authentication-related errors
-      if (
-        connectError.code === Code.Unauthenticated ||
-        connectError.code === Code.PermissionDenied
-      ) {
-        return new FlightAuthError(`${operation} failed: ${connectError.message}`, error)
+    if (error instanceof ConnectError) {
+      if (error.code === Code.Unauthenticated) {
+        return new FlightAuthError(`${operation} failed: ${error.message}`, error)
+      }
+      // A verdict on a valid identity, so never a reason to refresh credentials
+      if (error.code === Code.PermissionDenied) {
+        return new FlightPermissionError(`${operation} failed: ${error.message}`, error)
       }
 
-      const transportError = this.#wrapTransportError(connectError, operation, timeoutMs)
+      const transportError = this.#wrapTransportError(error, operation, timeoutMs)
       if (transportError !== undefined) {
         return transportError
       }
 
-      const rawMessage = connectError.rawMessage ?? connectError.message
+      const { rawMessage } = error
       const limit =
-        connectError.code === Code.ResourceExhausted
+        error.code === Code.ResourceExhausted
           ? MESSAGE_LIMIT_PATTERN.exec(rawMessage)?.[1]
           : undefined
       if (limit === "readMaxBytes" || limit === "writeMaxBytes") {
@@ -871,10 +1089,11 @@ export class FlightClient implements AsyncDisposable {
       }
 
       return new FlightServerError(
-        `${operation} failed: ${connectError.message}`,
-        connectCodeName(connectError.code),
-        connectError.rawMessage,
-        error
+        `${operation} failed: ${error.message}`,
+        STATUS_CODES[error.code],
+        rawMessage,
+        error,
+        statusDetails(error)
       )
     }
 

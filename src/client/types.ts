@@ -51,7 +51,9 @@ export type BasicAuthCredentials = {
  *
  * @remarks
  * - `bearer`: Sets Authorization header with Bearer token
- * - `basic`: Uses Flight Handshake RPC with BasicAuth credentials
+ * - `basic`: Uses Flight Handshake RPC with BasicAuth credentials. The client
+ *   runs the handshake before its first call, and again when the server rejects
+ *   the session as unauthenticated
  * - `none`: No authentication
  */
 export type AuthOptions =
@@ -144,7 +146,8 @@ export type FlightClientOptions = {
   /**
    * Authentication options.
    * - `bearer`: Sets Authorization header with Bearer token
-   * - `basic`: Uses Flight Handshake RPC with BasicAuth
+   * - `basic`: Uses Flight Handshake RPC with BasicAuth, run before the first
+   *   call and again when the server rejects the session as unauthenticated
    * - `none`: No authentication (default)
    */
   auth?: AuthOptions

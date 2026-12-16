@@ -1,12 +1,19 @@
 import {
   Dictionary,
+  Field,
   Int8,
   Int16,
   Int32,
+  makeData,
   makeVector,
+  Message,
+  RecordBatch,
+  Schema,
+  Struct,
   Table,
   tableFromArrays,
   Utf8,
+  type Vector,
   vectorFromArray
 } from "apache-arrow"
 import { describe, expect, it } from "vitest"
@@ -138,6 +145,55 @@ describe("encoding under maxFlightDataBytes", () => {
       expect(messageBytes(message)).toBeLessThanOrEqual(100 * 1024)
     }
     expect(rows(await decodeFlightDataToTable(replay(messages)))).toEqual(rows(table))
+  })
+
+  it("sends a dictionary once for the batches that share it, and only its new values after", async () => {
+    const type = new Dictionary(new Utf8(), new Int32(), 900)
+    const field = new Field("name", type, true)
+    const schema = new Schema([field])
+    const words = (...values: string[]): Vector<Utf8> => vectorFromArray(values, new Utf8())
+    const batch = (keys: number[], dictionary: Vector<Utf8>): RecordBatch =>
+      new RecordBatch(
+        schema,
+        makeData({
+          type: new Struct([field]),
+          length: keys.length,
+          nullCount: 0,
+          children: [
+            makeData({ type, length: keys.length, data: Int32Array.from(keys), dictionary })
+          ]
+        })
+      )
+
+    const shared = words("a", "b")
+    const batches = [
+      batch([0, 1], shared),
+      batch([1, 0], shared),
+      batch([2, 0], shared.concat(words("c"))),
+      batch([0], words("z"))
+    ]
+    const messages = await collect(encodeRecordBatchesToFlightData(batches, schema))
+
+    const kinds = messages.map(({ dataHeader }) => {
+      const message = Message.decode(dataHeader)
+      if (message.isDictionaryBatch()) {
+        return message.header().isDelta ? "delta" : "dictionary"
+      }
+      return message.isRecordBatch() ? "batch" : "schema"
+    })
+    expect(kinds).toEqual([
+      "schema",
+      "dictionary",
+      "batch",
+      "batch",
+      "delta",
+      "batch",
+      "dictionary",
+      "batch"
+    ])
+
+    const decoded = await decodeFlightDataToTable(replay(messages))
+    expect([...(decoded.getChild("name") ?? [])]).toEqual(["a", "b", "b", "a", "c", "a", "z"])
   })
 
   it("refuses a row that cannot fit", async () => {

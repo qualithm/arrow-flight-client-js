@@ -15,18 +15,12 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
 import { createFlightSqlClient, type FlightSqlClient } from "../../client"
-import { config, isFlightAvailable } from "./config"
+import { config, serverAvailable } from "./config"
 
-describe("Datatype Decoding Integration", () => {
+describe.skipIf(!serverAvailable)("Datatype Decoding Integration", () => {
   let client: FlightSqlClient
-  let available: boolean
 
   beforeAll(async () => {
-    available = await isFlightAvailable()
-    if (!available) {
-      return
-    }
-
     const auth =
       config.bearerToken !== undefined
         ? { type: "bearer" as const, token: config.bearerToken }
@@ -40,16 +34,10 @@ describe("Datatype Decoding Integration", () => {
   })
 
   afterAll(() => {
-    if (available) {
-      client.close()
-    }
+    client.close()
   })
 
   it("decodes a UTF-8 string column to a JS string", async () => {
-    if (!available) {
-      return
-    }
-
     const table = await client.query(`SELECT id, name FROM ${config.tables.strings}`)
 
     expect(table.numRows).toBeGreaterThan(0)
@@ -65,10 +53,6 @@ describe("Datatype Decoding Integration", () => {
   })
 
   it("decodes the spread of common Arrow datatypes", async () => {
-    if (!available) {
-      return
-    }
-
     const table = await client.query(`SELECT * FROM ${config.tables.allTypes}`)
 
     expect(table.numRows).toBeGreaterThan(0)

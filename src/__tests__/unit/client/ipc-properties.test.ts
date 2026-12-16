@@ -67,15 +67,12 @@ async function collect(table: ReturnType<typeof tableFromArrays>): Promise<Fligh
   return messages
 }
 
-/** Decodes, or rejects with FlightDecodeError (or the empty-stream error); any other throw fails. */
+/** Decodes, or rejects with FlightDecodeError; any other throw fails. */
 async function decodeOrTypedError(messages: readonly FlightData[]): Promise<void> {
   try {
     await decodeFlightDataToTable(streamOf(messages))
   } catch (error) {
-    const typed =
-      error instanceof FlightDecodeError ||
-      (error instanceof Error && error.message === "no record batches received from stream")
-    expect(typed, String(error)).toBe(true)
+    expect(error).toBeInstanceOf(FlightDecodeError)
   }
 }
 
