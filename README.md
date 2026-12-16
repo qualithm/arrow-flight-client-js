@@ -228,6 +228,8 @@ const table = await sqlClient.query("SELECT * FROM users", {
 })
 ```
 
+Leaving a stream's loop early, by `break`, `return` or a throw, cancels its call on the server.
+
 A query bounded by a signal, `AbortSignal.timeout()` included, rejects with a
 `FlightCancelledError`, not a `FlightTimeoutError`. `query`, `queryBatches`, `queryStream` and
 `getQueryInfo` take a `signal`; prepared statements and metadata queries use only the client's
