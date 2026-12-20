@@ -1781,6 +1781,100 @@ describe("FlightClient", () => {
       expect(tokensSent().at(-1)).toBe("Bearer session-3")
       expect(mockHandshake).toHaveBeenCalledTimes(3)
     })
+
+    /** Holds every handshake open until `release` is called, then opens numbered sessions. */
+    function holdHandshakes(): { release: () => void } {
+      let opened = 0
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      mockHandshake.mockImplementation(async function* () {
+        await gate
+        yield {
+          protocolVersion: 0n,
+          payload: new TextEncoder().encode(`session-${String(++opened)}`)
+        }
+      })
+      return { release }
+    }
+
+    it("shares one handshake between concurrent authenticate calls", async () => {
+      const { release } = holdHandshakes()
+      const client = new FlightClient(options)
+
+      const tokens = Promise.all([1, 2, 3, 4, 5].map(async () => client.authenticate()))
+      release()
+
+      expect(await tokens).toEqual(Array(5).fill("session-1"))
+      expect(mockHandshake).toHaveBeenCalledTimes(1)
+    })
+
+    it("joins an explicit handshake to the one in flight and keeps its session", async () => {
+      const { release } = holdHandshakes()
+      mockGetFlightInfo.mockResolvedValue({})
+      const client = new FlightClient(options)
+
+      const refreshed = client.authenticate()
+      const explicit = client.handshake()
+      const joined = client.authenticate()
+      release()
+
+      expect(await Promise.all([refreshed, explicit, joined])).toEqual([
+        "session-1",
+        "session-1",
+        "session-1"
+      ])
+      expect(mockHandshake).toHaveBeenCalledTimes(1)
+      await client.getFlightInfo({ type: "path", path: ["a"] })
+      expect(tokensSent()).toEqual(["Bearer session-1"])
+    })
+
+    it("runs its own handshake when the one it joined fails", async () => {
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      mockHandshake
+        .mockImplementationOnce(async function* () {
+          await gate
+          yield* []
+          throw new ConnectError("unavailable", Code.Unavailable)
+        })
+        .mockImplementationOnce(async function* () {
+          yield await Promise.resolve({
+            protocolVersion: 0n,
+            payload: new TextEncoder().encode("session-2")
+          })
+        })
+      const client = new FlightClient(options)
+
+      const failed = client.authenticate()
+      const explicit = client.handshake()
+      release()
+
+      await expect(failed).rejects.toBeInstanceOf(FlightError)
+      expect(await explicit).toBe("session-2")
+      expect(mockHandshake).toHaveBeenCalledTimes(2)
+    })
+
+    it("lets an explicit handshake lead and a refresh join it", async () => {
+      const { release } = holdHandshakes()
+      mockGetFlightInfo.mockResolvedValue({})
+      const client = new FlightClient(options)
+
+      const explicit = client.handshake()
+      const joined = client.authenticate()
+      const second = client.handshake()
+      release()
+
+      expect(await explicit).toBe("session-1")
+      expect(await joined).toBe("session-1")
+      expect(await second).toBe("session-1")
+      expect(mockHandshake).toHaveBeenCalledTimes(1)
+      await client.getFlightInfo({ type: "path", path: ["a"] })
+      expect(tokensSent()).toEqual(["Bearer session-1"])
+    })
   })
 
   describe("authProvider", () => {
