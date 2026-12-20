@@ -869,6 +869,48 @@ describe("FlightClient", () => {
       expect(collected[1]).toMatchObject({ appMetadata: new Uint8Array([2]) })
     })
 
+    it("rejects with the input's own error class when its input throws", async () => {
+      class SourceExhaustedError extends Error {}
+      // eslint-disable-next-line require-yield -- acknowledges nothing
+      mockDoPut.mockImplementation(async function* (data: AsyncIterable<unknown>) {
+        for await (const _ of data) {
+          // drain
+        }
+      })
+      // eslint-disable-next-line require-yield -- fails before its first message
+      async function* input(): AsyncGenerator<FlightData> {
+        await Promise.resolve()
+        throw new SourceExhaustedError("source exhausted")
+      }
+
+      const client = new FlightClient({ url: "http://localhost:8815" })
+      const iterable = client.doPut(input())
+      const error: unknown = await iterable[Symbol.asyncIterator]()
+        .next()
+        .then(
+          () => undefined,
+          (reason: unknown) => reason
+        )
+
+      expect(error).toBeInstanceOf(SourceExhaustedError)
+      expect(error).not.toBeInstanceOf(FlightError)
+    })
+
+    it("keeps a server refusal mid-upload as FlightServerError", async () => {
+      // eslint-disable-next-line require-yield -- refuses before acknowledging
+      mockDoPut.mockImplementation(async function* () {
+        await Promise.resolve()
+        throw new ConnectError("table is read only", Code.FailedPrecondition)
+      })
+
+      const client = new FlightClient({ url: "http://localhost:8815" })
+      const iterable = client.doPut(asyncIterable([]))
+
+      await expect(iterable[Symbol.asyncIterator]().next()).rejects.toBeInstanceOf(
+        FlightServerError
+      )
+    })
+
     it("wraps errors as FlightError", async () => {
       mockDoPut.mockImplementation(() => {
         throw new Error("upload failed")

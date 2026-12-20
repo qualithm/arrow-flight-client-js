@@ -847,6 +847,9 @@ export class FlightClient implements AsyncDisposable {
    * @throws {FlightAuthError} If the server rejects the credentials. The upload
    * is not replayed, but basic credentials and an `authProvider`'s have been
    * refreshed by then, so the caller can upload again at once.
+   * @throws {FlightServerError} If the server refuses the upload.
+   * @throws The error `data` threw, unwrapped, if reading `data` fails. The
+   * server may already hold the messages sent before it.
    *
    * @example
    * ```ts
