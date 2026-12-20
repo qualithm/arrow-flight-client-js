@@ -259,6 +259,13 @@ export type PreparedStatement = {
    * Empty if the statement has no parameters.
    */
   parameterSchema: Uint8Array
+
+  /**
+   * The server's hint for how to execute the statement: `true` for
+   * `executePreparedUpdate`, `false` for `executePrepared`. `undefined` when the
+   * server gives no hint.
+   */
+  isUpdate?: boolean
 }
 
 /**
@@ -514,11 +521,15 @@ export class FlightSqlClient implements AsyncDisposable {
       throw new FlightError("failed to create prepared statement: no response from server")
     }
 
-    return {
+    const statement: PreparedStatement = {
       handle: result.preparedStatementHandle,
       datasetSchema: result.datasetSchema,
       parameterSchema: result.parameterSchema
     }
+    if (result.isUpdate !== undefined) {
+      statement.isUpdate = result.isUpdate
+    }
+    return statement
   }
 
   /**
