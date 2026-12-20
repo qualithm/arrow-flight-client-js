@@ -37,10 +37,12 @@ import { FlightClient } from "./flight-client.js"
 import {
   checkBatchSchemas,
   decodeFlightDataStream,
-  decodeFlightDataToTable,
   decodeIpcSchema,
   type EncodeFlightDataOptions,
-  encodeRecordBatchesToFlightData
+  encodeRecordBatchesToFlightData,
+  tableFromBatches,
+  widenSchema,
+  withSchema
 } from "./ipc.js"
 import { parameterBinder } from "./parameters.js"
 import type { CallOptions, FlightClientOptions } from "./types.js"
@@ -417,6 +419,7 @@ export class FlightSqlClient implements AsyncDisposable {
    * @param query - SQL query string
    * @param options - Query execution options
    * @yields RecordBatch objects
+   * @throws {FlightDecodeError} When an endpoint's schema differs from the result's in a field name or type
    *
    * @example
    * ```ts
@@ -429,10 +432,8 @@ export class FlightSqlClient implements AsyncDisposable {
     query: string,
     options?: ExecuteQueryOptions
   ): AsyncGenerator<RecordBatch<T>> {
-    const stream = this.queryStream(query, options)
-    for await (const batch of decodeFlightDataStream<T>(stream)) {
-      yield batch
-    }
+    const flightInfo = await this.getQueryInfo(query, options)
+    yield* this.#readBatches<T>(flightInfo, { signal: options?.signal })
   }
 
   /**
@@ -904,9 +905,39 @@ export class FlightSqlClient implements AsyncDisposable {
     flightInfo: FlightInfo,
     call?: CallOptions
   ): Promise<Table<T>> {
-    return decodeFlightDataToTable<T>(this.#readEndpoints(flightInfo, call), {
-      schema: infoSchema(flightInfo)
-    })
+    return tableFromBatches<T>(this.#readBatches<T>(flightInfo, call), infoSchema(flightInfo))
+  }
+
+  /**
+   * Decodes each endpoint of a FlightInfo as its own stream. Endpoints that
+   * differ only in nullability yield their batches with each such field
+   * nullable from then on; any other difference is refused.
+   *
+   * @throws {FlightDecodeError} Naming the first endpoint whose schema differs
+   */
+  async *#readBatches<T extends TypeMap>(
+    flightInfo: FlightInfo,
+    call?: CallOptions
+  ): AsyncGenerator<RecordBatch<T>> {
+    let widest: Schema | undefined
+    for (const [index, endpoint] of flightInfo.endpoint.entries()) {
+      for await (const batch of decodeFlightDataStream<T>(
+        this.#flight.fetchEndpoint(endpoint, call)
+      )) {
+        if (widest === undefined) {
+          widest = batch.schema
+        } else if (batch.schema !== widest) {
+          const widened = widenSchema(widest, batch.schema)
+          if (widened === undefined) {
+            throw new FlightDecodeError(
+              `endpoint ${String(index)} has a schema that differs from the result's in a field name or type`
+            )
+          }
+          widest = widened
+        }
+        yield withSchema(batch, widest)
+      }
+    }
   }
 
   /** Commits or rolls back a transaction using EndTransaction action. */

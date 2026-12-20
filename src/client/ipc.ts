@@ -10,6 +10,7 @@ import {
   type Data,
   DataType,
   type Dictionary,
+  type Field,
   makeBuilder,
   makeData,
   makeVector,
@@ -17,7 +18,7 @@ import {
   RecordBatch,
   RecordBatchReader,
   RecordBatchStreamWriter,
-  type Schema,
+  Schema,
   Struct,
   Table,
   Type,
@@ -169,24 +170,96 @@ export async function decodeFlightDataToTable<T extends TypeMap = TypeMap>(
   stream: AsyncIterable<FlightData>,
   options?: DecodeTableOptions
 ): Promise<Table<T>> {
-  const batches: RecordBatch<T>[] = []
+  return tableFromBatches(decodeFlightDataStream<T>(stream, options), options?.schema)
+}
 
-  for await (const batch of decodeFlightDataStream<T>(stream, options)) {
-    if (options?.schema !== undefined && batch.schema !== batches.at(-1)?.schema) {
-      checkStreamSchema(batch.schema, options.schema)
+/**
+ * Collect decoded batches into one Table. Batches whose schemas differ only in
+ * nullability take the widest, with each such field nullable.
+ *
+ * @internal Not part of the package's public API
+ * @param batches - The decoded batches
+ * @param schema - The schema the batches should have, and of the empty Table
+ * no batches decode to
+ * @returns The Table
+ * @throws {FlightDecodeError} When a batch's schema disagrees with `schema` or
+ * with another batch's, or there are no batches and no `schema`
+ */
+export async function tableFromBatches<T extends TypeMap = TypeMap>(
+  batches: AsyncIterable<RecordBatch<T>>,
+  schema?: Schema
+): Promise<Table<T>> {
+  const collected: RecordBatch<T>[] = []
+  let widest: Schema | undefined
+  for await (const batch of batches) {
+    if (batch.schema !== widest) {
+      if (schema !== undefined) {
+        checkStreamSchema(batch.schema, schema)
+      }
+      widest = widest === undefined ? batch.schema : (widenSchema(widest, batch.schema) ?? widest)
     }
-    batches.push(batch)
+    collected.push(batch)
   }
 
-  if (batches.length === 0) {
-    if (options?.schema === undefined) {
+  if (widest === undefined) {
+    if (schema === undefined) {
       throw new FlightDecodeError("no record batches received from stream, and no schema given")
     }
-    return new Table<T>(options.schema as Schema<T>)
+    return new Table<T>(schema as Schema<T>)
   }
+  const final = widest
+  try {
+    return new Table<T>(collected.map((batch) => withSchema(batch, final)))
+  } catch (error) {
+    throw new FlightDecodeError("record batches in the result have different schemas", error)
+  }
+}
 
-  // Create table from the collected batches
-  return new Table<T>(batches)
+/**
+ * The schema both `a` and `b` fit when they differ at most in nullability:
+ * each field nullable in either is nullable.
+ *
+ * @internal Not part of the package's public API
+ * @returns The widened schema, or undefined when the field names or types differ
+ */
+export function widenSchema(a: Schema, b: Schema): Schema | undefined {
+  if (a.fields.length !== b.fields.length) {
+    return undefined
+  }
+  let widened = false
+  const fields: Field[] = []
+  for (const [i, field] of a.fields.entries()) {
+    const other = b.fields[i]
+    if (
+      field.name !== other.name ||
+      !util.compareTypes(field.type as DataType, other.type as DataType)
+    ) {
+      return undefined
+    }
+    if (other.nullable && !field.nullable) {
+      widened = true
+      fields.push(field.clone({ nullable: true }))
+    } else {
+      fields.push(field)
+    }
+  }
+  return widened ? new Schema(fields, a.metadata) : a
+}
+
+/**
+ * `batch` under `schema`, when `schema` differs from its own at most by more
+ * fields being nullable.
+ *
+ * @internal Not part of the package's public API
+ */
+export function withSchema<T extends TypeMap>(
+  batch: RecordBatch<T>,
+  schema: Schema
+): RecordBatch<T> {
+  if (batch.schema === schema || widenSchema(schema, batch.schema) !== schema) {
+    return batch
+  }
+  return new RecordBatch<T>(schema as Schema<T>, batch.data)
 }
 
 /**
