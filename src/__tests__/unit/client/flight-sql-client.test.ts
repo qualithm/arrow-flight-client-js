@@ -82,11 +82,12 @@ function createMockFlightInfo(ticketBytes = new Uint8Array([1, 2, 3])): FlightIn
 }
 
 // Helper to create a mock prepared statement response
-function createMockPreparedStatementResponse(): { body: Uint8Array } {
+function createMockPreparedStatementResponse(isUpdate?: boolean): { body: Uint8Array } {
   const msg = create(ActionCreatePreparedStatementResultSchema, {
     preparedStatementHandle: new Uint8Array([1, 2, 3, 4]),
     datasetSchema: new Uint8Array([5, 6]),
-    parameterSchema: new Uint8Array([7, 8, 9])
+    parameterSchema: new Uint8Array([7, 8, 9]),
+    isUpdate
   })
   return { body: toBinary(AnySchema, anyPack(ActionCreatePreparedStatementResultSchema, msg)) }
 }
@@ -473,6 +474,19 @@ describe("FlightSqlClient", () => {
       expect(stmt.handle).toEqual(new Uint8Array([1, 2, 3, 4]))
       expect(stmt.datasetSchema).toEqual(new Uint8Array([5, 6]))
       expect(stmt.parameterSchema).toEqual(new Uint8Array([7, 8, 9]))
+      expect(stmt.isUpdate).toBeUndefined()
+      expect("isUpdate" in stmt).toBe(false)
+    })
+
+    it.each([true, false])("returns the server's isUpdate hint %s", async (isUpdate) => {
+      const mockDoAction = vi
+        .fn()
+        .mockReturnValue(asyncIterable([createMockPreparedStatementResponse(isUpdate)]))
+      const client = new FlightSqlClient(createMockFlightClient({ doAction: mockDoAction }))
+
+      const stmt = await client.prepare("DELETE FROM users WHERE id = ?")
+
+      expect(stmt.isUpdate).toBe(isUpdate)
     })
   })
 
