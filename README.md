@@ -83,8 +83,9 @@ try {
     transactionId: txn.id
   })
   await client.commit(txn)
-} catch {
+} catch (error) {
   await client.rollback(txn)
+  throw error
 }
 
 // Database metadata
