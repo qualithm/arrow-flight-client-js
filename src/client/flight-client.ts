@@ -395,14 +395,34 @@ export class FlightClient implements AsyncDisposable {
    */
   async handshake(payload?: Uint8Array, options?: CallOptions): Promise<string> {
     this.#assertOpen()
+    // A handshake already in flight opens the session this one would: share it. Only
+    // one runs at a time, so none can resolve after a newer one and replace its session
+    for (let inFlight = this.#refreshInFlight; inFlight !== undefined; ) {
+      const shared = await inFlight.catch(() => undefined)
+      if (shared !== undefined) {
+        return shared
+      }
+      inFlight = this.#refreshInFlight
+    }
+    const run: Promise<string> = this.#explicitHandshake(payload, options).finally(() => {
+      if (this.#refreshInFlight === run) {
+        this.#refreshInFlight = undefined
+      }
+    })
+    this.#refreshInFlight = run
+    return run
+  }
+
+  /** Runs an explicit handshake and puts its session in force. */
+  async #explicitHandshake(payload?: Uint8Array, options?: CallOptions): Promise<string> {
     const token = await this.#requestSessionToken(this.#effectiveAuth(), payload, options)
     this.#authToken = token
     this.#authenticated = true
     if (this.#options.authProvider === undefined) {
       // This session stands in for the one the first call would open
       this.#currentAuth = this.#options.auth
-      this.#authGeneration++
     }
+    this.#authGeneration++
     return token
   }
 
@@ -989,9 +1009,12 @@ export class FlightClient implements AsyncDisposable {
    */
   async #refreshAuth(operation: string): Promise<string | undefined> {
     if (this.#refreshInFlight === undefined) {
-      this.#refreshInFlight = this.#resolveFromProvider().finally(() => {
-        this.#refreshInFlight = undefined
+      const refresh: Promise<string | undefined> = this.#resolveFromProvider().finally(() => {
+        if (this.#refreshInFlight === refresh) {
+          this.#refreshInFlight = undefined
+        }
       })
+      this.#refreshInFlight = refresh
     }
     try {
       return await this.#refreshInFlight
