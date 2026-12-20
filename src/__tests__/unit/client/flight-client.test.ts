@@ -11,7 +11,7 @@ import {
   FlightServerError,
   FlightTimeoutError
 } from "../../../client/errors.js"
-import type { Compression } from "../../../client/index.js"
+import type { AuthOptions, Compression } from "../../../client/index.js"
 import {
   BasicAuthSchema,
   type FlightData,
@@ -2244,6 +2244,114 @@ describe("FlightClient", () => {
       expect(mockListFlights).toHaveBeenCalledTimes(1)
       // Refreshed all the same, for the next call
       expect(provider).toHaveBeenCalledTimes(2)
+    })
+
+    describe("rejections that arrive after a refresh", () => {
+      const sleep = async (ms: number): Promise<void> =>
+        new Promise((resolve) => setTimeout(resolve, ms))
+      const paths = [0, 15, 30, 45]
+
+      /** A bearer provider that issues `p-1`, `p-2`, and so on. */
+      function bearerProvider(): ReturnType<typeof vi.fn<() => AuthOptions>> {
+        let issued = 0
+        return vi.fn((): AuthOptions => ({ type: "bearer", token: `p-${String(++issued)}` }))
+      }
+
+      /** A basic provider whose every handshake opens the next numbered session. */
+      function basicProvider(): ReturnType<typeof vi.fn<() => AuthOptions>> {
+        let opened = 0
+        mockHandshake.mockImplementation(() =>
+          asyncIterable([
+            {
+              protocolVersion: 0n,
+              payload: new TextEncoder().encode(`p-${String(++opened)}`)
+            }
+          ])
+        )
+        return vi.fn(
+          (): AuthOptions => ({ type: "basic", credentials: { username: "u", password: "p" } })
+        )
+      }
+
+      /** Rejects a call sent with `p-1` once its path's delay has passed, else answers. */
+      function rejectFirstTokenAfter(): void {
+        mockGetFlightInfo.mockImplementation(
+          async (
+            descriptor: { path: string[] },
+            { headers }: { headers: Record<string, string> }
+          ) => {
+            if (headers.Authorization === "Bearer p-1") {
+              await sleep(Number(descriptor.path[0]))
+              throw unauthenticated()
+            }
+            return {}
+          }
+        )
+        mockListFlights.mockImplementation(
+          (
+            criteria: { expression: Uint8Array },
+            { headers }: { headers: Record<string, string> }
+          ) =>
+            (async function* () {
+              if (headers.Authorization === "Bearer p-1") {
+                await sleep(Number(new TextDecoder().decode(criteria.expression)))
+                throw unauthenticated()
+              }
+              yield await Promise.resolve({ flightDescriptor: { path: ["a"] } })
+            })()
+        )
+      }
+
+      async function listAll(
+        client: InstanceType<typeof FlightClient>,
+        delay: number
+      ): Promise<void> {
+        for await (const _ of client.listFlights({
+          expression: new TextEncoder().encode(String(delay))
+        })) {
+          // drain
+        }
+      }
+
+      it.each([
+        ["bearer", bearerProvider, 0],
+        ["basic", basicProvider, 2]
+      ] as const)(
+        "refreshes %s credentials once for unary calls rejected one after another",
+        async (_, makeProvider, handshakes) => {
+          const provider = makeProvider()
+          rejectFirstTokenAfter()
+          const client = new FlightClient({ url: "http://localhost:8815", authProvider: provider })
+
+          await Promise.all(
+            paths.map(async (delay) =>
+              client.getFlightInfo({ type: "path", path: [String(delay)] })
+            )
+          )
+
+          expect(provider).toHaveBeenCalledTimes(2)
+          expect(mockHandshake).toHaveBeenCalledTimes(handshakes)
+          expect(mockGetFlightInfo).toHaveBeenCalledTimes(paths.length * 2)
+        }
+      )
+
+      it.each([
+        ["bearer", bearerProvider, 0],
+        ["basic", basicProvider, 2]
+      ] as const)(
+        "refreshes %s credentials once for streams rejected one after another",
+        async (_, makeProvider, handshakes) => {
+          const provider = makeProvider()
+          rejectFirstTokenAfter()
+          const client = new FlightClient({ url: "http://localhost:8815", authProvider: provider })
+
+          await Promise.all(paths.map(async (delay) => listAll(client, delay)))
+
+          expect(provider).toHaveBeenCalledTimes(2)
+          expect(mockHandshake).toHaveBeenCalledTimes(handshakes)
+          expect(mockListFlights).toHaveBeenCalledTimes(paths.length * 2)
+        }
+      )
     })
 
     describe("a doPut whose token has expired", () => {
