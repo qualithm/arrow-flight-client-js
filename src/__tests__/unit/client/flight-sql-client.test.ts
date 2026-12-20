@@ -1132,18 +1132,44 @@ describe("FlightSqlClient", () => {
       )
     })
 
-    it("rejects a result that is not in an Any", async () => {
+    it("decodes a prepare result a server sent without an Any", async () => {
       const bare = create(ActionCreatePreparedStatementResultSchema, {
         preparedStatementHandle: new TextEncoder().encode("handle"),
         datasetSchema: new Uint8Array([5, 6]),
         parameterSchema: new Uint8Array([7, 8, 9])
       })
       const body = toBinary(ActionCreatePreparedStatementResultSchema, bare)
-      await expect(withActionBody(body).prepare("SELECT 1")).rejects.toThrow(
-        new FlightDecodeError(
-          'expected a arrow.flight.protocol.sql.ActionCreatePreparedStatementResult result, got "handle"'
-        )
-      )
+
+      const statement = await withActionBody(body).prepare("SELECT 1")
+
+      expect(statement.handle).toEqual(new TextEncoder().encode("handle"))
+      expect(statement.datasetSchema).toEqual(new Uint8Array([5, 6]))
+      expect(statement.parameterSchema).toEqual(new Uint8Array([7, 8, 9]))
+    })
+
+    it("decodes a prepare result wrapped in an Any", async () => {
+      const result = create(ActionCreatePreparedStatementResultSchema, {
+        preparedStatementHandle: new TextEncoder().encode("handle"),
+        datasetSchema: new Uint8Array([5, 6]),
+        parameterSchema: new Uint8Array([7, 8, 9])
+      })
+      const body = toBinary(AnySchema, anyPack(ActionCreatePreparedStatementResultSchema, result))
+
+      const statement = await withActionBody(body).prepare("SELECT 1")
+
+      expect(statement.handle).toEqual(new TextEncoder().encode("handle"))
+      expect(statement.datasetSchema).toEqual(new Uint8Array([5, 6]))
+    })
+
+    it("decodes a beginTransaction result a server sent without an Any", async () => {
+      const bare = create(ActionBeginTransactionResultSchema, {
+        transactionId: new Uint8Array([10, 20])
+      })
+      const body = toBinary(ActionBeginTransactionResultSchema, bare)
+
+      const transaction = await withActionBody(body).beginTransaction()
+
+      expect(transaction.id).toEqual(new Uint8Array([10, 20]))
     })
 
     it("terminates on arbitrary bytes and throws only FlightDecodeError", async () => {
