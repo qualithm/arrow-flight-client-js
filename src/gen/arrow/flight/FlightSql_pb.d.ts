@@ -763,6 +763,15 @@ export declare type ActionCreatePreparedStatementResult = Message<"arrow.flight.
    * @generated from field: bytes parameter_schema = 3;
    */
   parameterSchema: Uint8Array;
+
+  /**
+   * When set to true, the query should be executed with CommandPreparedStatementUpdate,
+   * when set to false, the query should be executed with CommandPreparedStatementQuery.
+   * If not set, the client can choose how to execute the query.
+   *
+   * @generated from field: optional bool is_update = 4;
+   */
+  isUpdate?: boolean | undefined;
 };
 
 /**
@@ -2621,6 +2630,41 @@ export enum SqlInfo {
    * @generated from enum value: SQL_STORED_FUNCTIONS_USING_CALL_SYNTAX_SUPPORTED = 576;
    */
   SQL_STORED_FUNCTIONS_USING_CALL_SYNTAX_SUPPORTED = 576,
+
+  /**
+   *
+   * Retrieves a UTF-8 string containing a Substrait dialect describing the
+   * part of Substrait the server accepts in a plan. See
+   * https://github.com/substrait-io/substrait/blob/main/text/dialect_schema.yaml.
+   *
+   * A plan that only uses what the dialect lists is expected to be accepted;
+   * one that uses anything else may be rejected. The dialect should only be
+   * returned if FLIGHT_SQL_SERVER_SUBSTRAIT is true. Its absence means that the
+   * server does not describe which part of Substrait it accepts, not that it
+   * accepts all of it.
+   *
+   * A dialect can be tens of kilobytes. A client that retrieves it repeatedly
+   * can retrieve SQL_SUBSTRAIT_DIALECT_HASH first and only retrieve this value
+   * when the hash has changed.
+   *
+   * @generated from enum value: SQL_SUBSTRAIT_DIALECT = 577;
+   */
+  SQL_SUBSTRAIT_DIALECT = 577,
+
+  /**
+   *
+   * Retrieves a string value identifying the content of SQL_SUBSTRAIT_DIALECT,
+   * for use as a client-side cache key. It is opaque to the client, which
+   * should only compare it for equality: the server must return a different
+   * value whenever the dialect changes, and should return the same value for
+   * the same dialect. A digest of the dialect, such as a hex-encoded SHA-256,
+   * satisfies this.
+   *
+   * Should only be returned if SQL_SUBSTRAIT_DIALECT is returned.
+   *
+   * @generated from enum value: SQL_SUBSTRAIT_DIALECT_HASH = 578;
+   */
+  SQL_SUBSTRAIT_DIALECT_HASH = 578,
 }
 
 /**

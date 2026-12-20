@@ -11,7 +11,7 @@ import {
   FlightServerError,
   FlightTimeoutError
 } from "../../../client/errors.js"
-import type { Compression } from "../../../client/index.js"
+import type { AuthOptions, Compression } from "../../../client/index.js"
 import {
   BasicAuthSchema,
   type FlightData,
@@ -867,6 +867,48 @@ describe("FlightClient", () => {
       expect(collected).toHaveLength(2)
       expect(collected[0]).toMatchObject({ appMetadata: new Uint8Array([1]) })
       expect(collected[1]).toMatchObject({ appMetadata: new Uint8Array([2]) })
+    })
+
+    it("rejects with the input's own error class when its input throws", async () => {
+      class SourceExhaustedError extends Error {}
+      // eslint-disable-next-line require-yield -- acknowledges nothing
+      mockDoPut.mockImplementation(async function* (data: AsyncIterable<unknown>) {
+        for await (const _ of data) {
+          // drain
+        }
+      })
+      // eslint-disable-next-line require-yield -- fails before its first message
+      async function* input(): AsyncGenerator<FlightData> {
+        await Promise.resolve()
+        throw new SourceExhaustedError("source exhausted")
+      }
+
+      const client = new FlightClient({ url: "http://localhost:8815" })
+      const iterable = client.doPut(input())
+      const error: unknown = await iterable[Symbol.asyncIterator]()
+        .next()
+        .then(
+          () => undefined,
+          (reason: unknown) => reason
+        )
+
+      expect(error).toBeInstanceOf(SourceExhaustedError)
+      expect(error).not.toBeInstanceOf(FlightError)
+    })
+
+    it("keeps a server refusal mid-upload as FlightServerError", async () => {
+      // eslint-disable-next-line require-yield -- refuses before acknowledging
+      mockDoPut.mockImplementation(async function* () {
+        await Promise.resolve()
+        throw new ConnectError("table is read only", Code.FailedPrecondition)
+      })
+
+      const client = new FlightClient({ url: "http://localhost:8815" })
+      const iterable = client.doPut(asyncIterable([]))
+
+      await expect(iterable[Symbol.asyncIterator]().next()).rejects.toBeInstanceOf(
+        FlightServerError
+      )
     })
 
     it("wraps errors as FlightError", async () => {
@@ -1781,6 +1823,100 @@ describe("FlightClient", () => {
       expect(tokensSent().at(-1)).toBe("Bearer session-3")
       expect(mockHandshake).toHaveBeenCalledTimes(3)
     })
+
+    /** Holds every handshake open until `release` is called, then opens numbered sessions. */
+    function holdHandshakes(): { release: () => void } {
+      let opened = 0
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      mockHandshake.mockImplementation(async function* () {
+        await gate
+        yield {
+          protocolVersion: 0n,
+          payload: new TextEncoder().encode(`session-${String(++opened)}`)
+        }
+      })
+      return { release }
+    }
+
+    it("shares one handshake between concurrent authenticate calls", async () => {
+      const { release } = holdHandshakes()
+      const client = new FlightClient(options)
+
+      const tokens = Promise.all([1, 2, 3, 4, 5].map(async () => client.authenticate()))
+      release()
+
+      expect(await tokens).toEqual(Array(5).fill("session-1"))
+      expect(mockHandshake).toHaveBeenCalledTimes(1)
+    })
+
+    it("joins an explicit handshake to the one in flight and keeps its session", async () => {
+      const { release } = holdHandshakes()
+      mockGetFlightInfo.mockResolvedValue({})
+      const client = new FlightClient(options)
+
+      const refreshed = client.authenticate()
+      const explicit = client.handshake()
+      const joined = client.authenticate()
+      release()
+
+      expect(await Promise.all([refreshed, explicit, joined])).toEqual([
+        "session-1",
+        "session-1",
+        "session-1"
+      ])
+      expect(mockHandshake).toHaveBeenCalledTimes(1)
+      await client.getFlightInfo({ type: "path", path: ["a"] })
+      expect(tokensSent()).toEqual(["Bearer session-1"])
+    })
+
+    it("runs its own handshake when the one it joined fails", async () => {
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      mockHandshake
+        .mockImplementationOnce(async function* () {
+          await gate
+          yield* []
+          throw new ConnectError("unavailable", Code.Unavailable)
+        })
+        .mockImplementationOnce(async function* () {
+          yield await Promise.resolve({
+            protocolVersion: 0n,
+            payload: new TextEncoder().encode("session-2")
+          })
+        })
+      const client = new FlightClient(options)
+
+      const failed = client.authenticate()
+      const explicit = client.handshake()
+      release()
+
+      await expect(failed).rejects.toBeInstanceOf(FlightError)
+      expect(await explicit).toBe("session-2")
+      expect(mockHandshake).toHaveBeenCalledTimes(2)
+    })
+
+    it("lets an explicit handshake lead and a refresh join it", async () => {
+      const { release } = holdHandshakes()
+      mockGetFlightInfo.mockResolvedValue({})
+      const client = new FlightClient(options)
+
+      const explicit = client.handshake()
+      const joined = client.authenticate()
+      const second = client.handshake()
+      release()
+
+      expect(await explicit).toBe("session-1")
+      expect(await joined).toBe("session-1")
+      expect(await second).toBe("session-1")
+      expect(mockHandshake).toHaveBeenCalledTimes(1)
+      await client.getFlightInfo({ type: "path", path: ["a"] })
+      expect(tokensSent()).toEqual(["Bearer session-1"])
+    })
   })
 
   describe("authProvider", () => {
@@ -2150,6 +2286,114 @@ describe("FlightClient", () => {
       expect(mockListFlights).toHaveBeenCalledTimes(1)
       // Refreshed all the same, for the next call
       expect(provider).toHaveBeenCalledTimes(2)
+    })
+
+    describe("rejections that arrive after a refresh", () => {
+      const sleep = async (ms: number): Promise<void> =>
+        new Promise((resolve) => setTimeout(resolve, ms))
+      const paths = [0, 15, 30, 45]
+
+      /** A bearer provider that issues `p-1`, `p-2`, and so on. */
+      function bearerProvider(): ReturnType<typeof vi.fn<() => AuthOptions>> {
+        let issued = 0
+        return vi.fn((): AuthOptions => ({ type: "bearer", token: `p-${String(++issued)}` }))
+      }
+
+      /** A basic provider whose every handshake opens the next numbered session. */
+      function basicProvider(): ReturnType<typeof vi.fn<() => AuthOptions>> {
+        let opened = 0
+        mockHandshake.mockImplementation(() =>
+          asyncIterable([
+            {
+              protocolVersion: 0n,
+              payload: new TextEncoder().encode(`p-${String(++opened)}`)
+            }
+          ])
+        )
+        return vi.fn(
+          (): AuthOptions => ({ type: "basic", credentials: { username: "u", password: "p" } })
+        )
+      }
+
+      /** Rejects a call sent with `p-1` once its path's delay has passed, else answers. */
+      function rejectFirstTokenAfter(): void {
+        mockGetFlightInfo.mockImplementation(
+          async (
+            descriptor: { path: string[] },
+            { headers }: { headers: Record<string, string> }
+          ) => {
+            if (headers.Authorization === "Bearer p-1") {
+              await sleep(Number(descriptor.path[0]))
+              throw unauthenticated()
+            }
+            return {}
+          }
+        )
+        mockListFlights.mockImplementation(
+          (
+            criteria: { expression: Uint8Array },
+            { headers }: { headers: Record<string, string> }
+          ) =>
+            (async function* () {
+              if (headers.Authorization === "Bearer p-1") {
+                await sleep(Number(new TextDecoder().decode(criteria.expression)))
+                throw unauthenticated()
+              }
+              yield await Promise.resolve({ flightDescriptor: { path: ["a"] } })
+            })()
+        )
+      }
+
+      async function listAll(
+        client: InstanceType<typeof FlightClient>,
+        delay: number
+      ): Promise<void> {
+        for await (const _ of client.listFlights({
+          expression: new TextEncoder().encode(String(delay))
+        })) {
+          // drain
+        }
+      }
+
+      it.each([
+        ["bearer", bearerProvider, 0],
+        ["basic", basicProvider, 2]
+      ] as const)(
+        "refreshes %s credentials once for unary calls rejected one after another",
+        async (_, makeProvider, handshakes) => {
+          const provider = makeProvider()
+          rejectFirstTokenAfter()
+          const client = new FlightClient({ url: "http://localhost:8815", authProvider: provider })
+
+          await Promise.all(
+            paths.map(async (delay) =>
+              client.getFlightInfo({ type: "path", path: [String(delay)] })
+            )
+          )
+
+          expect(provider).toHaveBeenCalledTimes(2)
+          expect(mockHandshake).toHaveBeenCalledTimes(handshakes)
+          expect(mockGetFlightInfo).toHaveBeenCalledTimes(paths.length * 2)
+        }
+      )
+
+      it.each([
+        ["bearer", bearerProvider, 0],
+        ["basic", basicProvider, 2]
+      ] as const)(
+        "refreshes %s credentials once for streams rejected one after another",
+        async (_, makeProvider, handshakes) => {
+          const provider = makeProvider()
+          rejectFirstTokenAfter()
+          const client = new FlightClient({ url: "http://localhost:8815", authProvider: provider })
+
+          await Promise.all(paths.map(async (delay) => listAll(client, delay)))
+
+          expect(provider).toHaveBeenCalledTimes(2)
+          expect(mockHandshake).toHaveBeenCalledTimes(handshakes)
+          expect(mockListFlights).toHaveBeenCalledTimes(paths.length * 2)
+        }
+      )
     })
 
     describe("a doPut whose token has expired", () => {

@@ -82,11 +82,12 @@ function createMockFlightInfo(ticketBytes = new Uint8Array([1, 2, 3])): FlightIn
 }
 
 // Helper to create a mock prepared statement response
-function createMockPreparedStatementResponse(): { body: Uint8Array } {
+function createMockPreparedStatementResponse(isUpdate?: boolean): { body: Uint8Array } {
   const msg = create(ActionCreatePreparedStatementResultSchema, {
     preparedStatementHandle: new Uint8Array([1, 2, 3, 4]),
     datasetSchema: new Uint8Array([5, 6]),
-    parameterSchema: new Uint8Array([7, 8, 9])
+    parameterSchema: new Uint8Array([7, 8, 9]),
+    isUpdate
   })
   return { body: toBinary(AnySchema, anyPack(ActionCreatePreparedStatementResultSchema, msg)) }
 }
@@ -473,6 +474,19 @@ describe("FlightSqlClient", () => {
       expect(stmt.handle).toEqual(new Uint8Array([1, 2, 3, 4]))
       expect(stmt.datasetSchema).toEqual(new Uint8Array([5, 6]))
       expect(stmt.parameterSchema).toEqual(new Uint8Array([7, 8, 9]))
+      expect(stmt.isUpdate).toBeUndefined()
+      expect("isUpdate" in stmt).toBe(false)
+    })
+
+    it.each([true, false])("returns the server's isUpdate hint %s", async (isUpdate) => {
+      const mockDoAction = vi
+        .fn()
+        .mockReturnValue(asyncIterable([createMockPreparedStatementResponse(isUpdate)]))
+      const client = new FlightSqlClient(createMockFlightClient({ doAction: mockDoAction }))
+
+      const stmt = await client.prepare("DELETE FROM users WHERE id = ?")
+
+      expect(stmt.isUpdate).toBe(isUpdate)
     })
   })
 
@@ -1118,18 +1132,44 @@ describe("FlightSqlClient", () => {
       )
     })
 
-    it("rejects a result that is not in an Any", async () => {
+    it("decodes a prepare result a server sent without an Any", async () => {
       const bare = create(ActionCreatePreparedStatementResultSchema, {
         preparedStatementHandle: new TextEncoder().encode("handle"),
         datasetSchema: new Uint8Array([5, 6]),
         parameterSchema: new Uint8Array([7, 8, 9])
       })
       const body = toBinary(ActionCreatePreparedStatementResultSchema, bare)
-      await expect(withActionBody(body).prepare("SELECT 1")).rejects.toThrow(
-        new FlightDecodeError(
-          'expected a arrow.flight.protocol.sql.ActionCreatePreparedStatementResult result, got "handle"'
-        )
-      )
+
+      const statement = await withActionBody(body).prepare("SELECT 1")
+
+      expect(statement.handle).toEqual(new TextEncoder().encode("handle"))
+      expect(statement.datasetSchema).toEqual(new Uint8Array([5, 6]))
+      expect(statement.parameterSchema).toEqual(new Uint8Array([7, 8, 9]))
+    })
+
+    it("decodes a prepare result wrapped in an Any", async () => {
+      const result = create(ActionCreatePreparedStatementResultSchema, {
+        preparedStatementHandle: new TextEncoder().encode("handle"),
+        datasetSchema: new Uint8Array([5, 6]),
+        parameterSchema: new Uint8Array([7, 8, 9])
+      })
+      const body = toBinary(AnySchema, anyPack(ActionCreatePreparedStatementResultSchema, result))
+
+      const statement = await withActionBody(body).prepare("SELECT 1")
+
+      expect(statement.handle).toEqual(new TextEncoder().encode("handle"))
+      expect(statement.datasetSchema).toEqual(new Uint8Array([5, 6]))
+    })
+
+    it("decodes a beginTransaction result a server sent without an Any", async () => {
+      const bare = create(ActionBeginTransactionResultSchema, {
+        transactionId: new Uint8Array([10, 20])
+      })
+      const body = toBinary(ActionBeginTransactionResultSchema, bare)
+
+      const transaction = await withActionBody(body).beginTransaction()
+
+      expect(transaction.id).toEqual(new Uint8Array([10, 20]))
     })
 
     it("terminates on arbitrary bytes and throws only FlightDecodeError", async () => {

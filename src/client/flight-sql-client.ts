@@ -5,7 +5,7 @@ import {
   type MessageShape,
   toBinary
 } from "@bufbuild/protobuf"
-import { anyPack, AnySchema, anyUnpack } from "@bufbuild/protobuf/wkt"
+import { type Any, anyPack, AnySchema, anyUnpack } from "@bufbuild/protobuf/wkt"
 import type { RecordBatch, Schema, Table, TypeMap } from "apache-arrow"
 
 import type { FlightData, FlightInfo } from "../gen/arrow/flight/Flight_pb.js"
@@ -37,10 +37,12 @@ import { FlightClient } from "./flight-client.js"
 import {
   checkBatchSchemas,
   decodeFlightDataStream,
-  decodeFlightDataToTable,
   decodeIpcSchema,
   type EncodeFlightDataOptions,
-  encodeRecordBatchesToFlightData
+  encodeRecordBatchesToFlightData,
+  tableFromBatches,
+  widenSchema,
+  withSchema
 } from "./ipc.js"
 import { parameterBinder } from "./parameters.js"
 import type { CallOptions, FlightClientOptions } from "./types.js"
@@ -71,30 +73,42 @@ function packMessage<Desc extends DescMessage>(
 }
 
 /**
- * Decodes a server's protobuf Any and the message it must hold.
+ * Decodes a server's result: a protobuf Any holding the expected message, or,
+ * from a server that skips the Any, that message itself. A body that parses as
+ * an Any with a type URL (one containing `/`) must name the expected message.
  *
- * @param schema - The message the Any must hold
- * @param body - The encoded Any
- * @returns The unpacked message
- * @throws {FlightDecodeError} When the body is not an Any, or holds another message type
+ * @param schema - The message the result must hold
+ * @param body - The encoded result
+ * @returns The decoded message
+ * @throws {FlightDecodeError} When the body decodes as neither, or its Any holds another message type
  */
 function unpackMessage<Desc extends DescMessage>(
   schema: Desc,
   body: Uint8Array
 ): MessageShape<Desc> {
-  let message: MessageShape<Desc> | undefined
-  let typeUrl: string
+  let any: Any | undefined
   try {
-    const any = fromBinary(AnySchema, body)
-    ;({ typeUrl } = any)
-    message = anyUnpack(any, schema)
+    any = fromBinary(AnySchema, body)
+  } catch {
+    any = undefined
+  }
+  if (any?.typeUrl.includes("/") === true) {
+    let message: MessageShape<Desc> | undefined
+    try {
+      message = anyUnpack(any, schema)
+    } catch (error) {
+      throw new FlightDecodeError(`failed to decode ${schema.typeName} result`, error)
+    }
+    if (message === undefined) {
+      throw new FlightDecodeError(`expected a ${schema.typeName} result, got "${any.typeUrl}"`)
+    }
+    return message
+  }
+  try {
+    return fromBinary(schema, body)
   } catch (error) {
     throw new FlightDecodeError(`failed to decode ${schema.typeName} result`, error)
   }
-  if (message === undefined) {
-    throw new FlightDecodeError(`expected a ${schema.typeName} result, got "${typeUrl}"`)
-  }
-  return message
 }
 
 /**
@@ -259,6 +273,13 @@ export type PreparedStatement = {
    * Empty if the statement has no parameters.
    */
   parameterSchema: Uint8Array
+
+  /**
+   * The server's hint for how to execute the statement: `true` for
+   * `executePreparedUpdate`, `false` for `executePrepared`. `undefined` when the
+   * server gives no hint.
+   */
+  isUpdate?: boolean
 }
 
 /**
@@ -398,6 +419,7 @@ export class FlightSqlClient implements AsyncDisposable {
    * @param query - SQL query string
    * @param options - Query execution options
    * @yields RecordBatch objects
+   * @throws {FlightDecodeError} When an endpoint's schema differs from the result's in a field name or type
    *
    * @example
    * ```ts
@@ -410,10 +432,8 @@ export class FlightSqlClient implements AsyncDisposable {
     query: string,
     options?: ExecuteQueryOptions
   ): AsyncGenerator<RecordBatch<T>> {
-    const stream = this.queryStream(query, options)
-    for await (const batch of decodeFlightDataStream<T>(stream)) {
-      yield batch
-    }
+    const flightInfo = await this.getQueryInfo(query, options)
+    yield* this.#readBatches<T>(flightInfo, { signal: options?.signal })
   }
 
   /**
@@ -514,11 +534,15 @@ export class FlightSqlClient implements AsyncDisposable {
       throw new FlightError("failed to create prepared statement: no response from server")
     }
 
-    return {
+    const statement: PreparedStatement = {
       handle: result.preparedStatementHandle,
       datasetSchema: result.datasetSchema,
       parameterSchema: result.parameterSchema
     }
+    if (result.isUpdate !== undefined) {
+      statement.isUpdate = result.isUpdate
+    }
+    return statement
   }
 
   /**
@@ -881,9 +905,39 @@ export class FlightSqlClient implements AsyncDisposable {
     flightInfo: FlightInfo,
     call?: CallOptions
   ): Promise<Table<T>> {
-    return decodeFlightDataToTable<T>(this.#readEndpoints(flightInfo, call), {
-      schema: infoSchema(flightInfo)
-    })
+    return tableFromBatches<T>(this.#readBatches<T>(flightInfo, call), infoSchema(flightInfo))
+  }
+
+  /**
+   * Decodes each endpoint of a FlightInfo as its own stream. Endpoints that
+   * differ only in nullability yield their batches with each such field
+   * nullable from then on; any other difference is refused.
+   *
+   * @throws {FlightDecodeError} Naming the first endpoint whose schema differs
+   */
+  async *#readBatches<T extends TypeMap>(
+    flightInfo: FlightInfo,
+    call?: CallOptions
+  ): AsyncGenerator<RecordBatch<T>> {
+    let widest: Schema | undefined
+    for (const [index, endpoint] of flightInfo.endpoint.entries()) {
+      for await (const batch of decodeFlightDataStream<T>(
+        this.#flight.fetchEndpoint(endpoint, call)
+      )) {
+        if (widest === undefined) {
+          widest = batch.schema
+        } else if (batch.schema !== widest) {
+          const widened = widenSchema(widest, batch.schema)
+          if (widened === undefined) {
+            throw new FlightDecodeError(
+              `endpoint ${String(index)} has a schema that differs from the result's in a field name or type`
+            )
+          }
+          widest = widened
+        }
+        yield withSchema(batch, widest)
+      }
+    }
   }
 
   /** Commits or rolls back a transaction using EndTransaction action. */
