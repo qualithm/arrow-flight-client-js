@@ -6,8 +6,8 @@ This directory contains vendored Protocol Buffer definitions from the Apache Arr
 
 - **Repository:** https://github.com/apache/arrow
 - **Path:** `format/Flight.proto`, `format/FlightSql.proto`
-- **Commit:** `aae49e8ba20a021d096288fef261c12d98d0a114`
-- **Date:** 2026-03-02
+- **Commit:** `3fa0be5b5c8249c1956d5519a5c94cc58ac0f08c`
+- **Date:** 2026-11-29
 
 ## Files
 
@@ -21,7 +21,7 @@ This directory contains vendored Protocol Buffer definitions from the Apache Arr
 Pick the apache/arrow commit to vendor, then fetch both files from it:
 
 ```bash
-commit=aae49e8ba20a021d096288fef261c12d98d0a114
+commit=3fa0be5b5c8249c1956d5519a5c94cc58ac0f08c
 
 curl -fsSL "https://raw.githubusercontent.com/apache/arrow/$commit/format/Flight.proto" \
   -o proto/arrow/flight/Flight.proto
