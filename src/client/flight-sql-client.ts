@@ -5,7 +5,7 @@ import {
   type MessageShape,
   toBinary
 } from "@bufbuild/protobuf"
-import { anyPack, AnySchema, anyUnpack } from "@bufbuild/protobuf/wkt"
+import { type Any, anyPack, AnySchema, anyUnpack } from "@bufbuild/protobuf/wkt"
 import type { RecordBatch, Schema, Table, TypeMap } from "apache-arrow"
 
 import type { FlightData, FlightInfo } from "../gen/arrow/flight/Flight_pb.js"
@@ -71,30 +71,42 @@ function packMessage<Desc extends DescMessage>(
 }
 
 /**
- * Decodes a server's protobuf Any and the message it must hold.
+ * Decodes a server's result: a protobuf Any holding the expected message, or,
+ * from a server that skips the Any, that message itself. A body that parses as
+ * an Any with a type URL (one containing `/`) must name the expected message.
  *
- * @param schema - The message the Any must hold
- * @param body - The encoded Any
- * @returns The unpacked message
- * @throws {FlightDecodeError} When the body is not an Any, or holds another message type
+ * @param schema - The message the result must hold
+ * @param body - The encoded result
+ * @returns The decoded message
+ * @throws {FlightDecodeError} When the body decodes as neither, or its Any holds another message type
  */
 function unpackMessage<Desc extends DescMessage>(
   schema: Desc,
   body: Uint8Array
 ): MessageShape<Desc> {
-  let message: MessageShape<Desc> | undefined
-  let typeUrl: string
+  let any: Any | undefined
   try {
-    const any = fromBinary(AnySchema, body)
-    ;({ typeUrl } = any)
-    message = anyUnpack(any, schema)
+    any = fromBinary(AnySchema, body)
+  } catch {
+    any = undefined
+  }
+  if (any?.typeUrl.includes("/") === true) {
+    let message: MessageShape<Desc> | undefined
+    try {
+      message = anyUnpack(any, schema)
+    } catch (error) {
+      throw new FlightDecodeError(`failed to decode ${schema.typeName} result`, error)
+    }
+    if (message === undefined) {
+      throw new FlightDecodeError(`expected a ${schema.typeName} result, got "${any.typeUrl}"`)
+    }
+    return message
+  }
+  try {
+    return fromBinary(schema, body)
   } catch (error) {
     throw new FlightDecodeError(`failed to decode ${schema.typeName} result`, error)
   }
-  if (message === undefined) {
-    throw new FlightDecodeError(`expected a ${schema.typeName} result, got "${typeUrl}"`)
-  }
-  return message
 }
 
 /**
