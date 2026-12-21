@@ -1,0 +1,18 @@
+{
+  "everything": {
+    "minified": 428245,
+    "gzip": 111909
+  },
+  "FlightClient only": {
+    "minified": 165476,
+    "gzip": 45604
+  },
+  "IPC only": {
+    "minified": 232601,
+    "gzip": 55369
+  },
+  "testing": {
+    "minified": 294719,
+    "gzip": 72030
+  }
+}

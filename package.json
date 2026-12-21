@@ -83,7 +83,7 @@
     "test:watch": "vitest",
     "test": "vitest run src/__tests__/unit",
     "typecheck": "tsc -p tsconfig.node.json --noEmit",
-    "validate:runtime": "bun run scripts/validate-runtime.ts"
+    "validate:runtime": "bun run scripts/validate-runtime.ts && bun run analyze:bundle"
   },
   "dependencies": {
     "@bufbuild/protobuf": "^2.17.0",
