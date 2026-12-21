@@ -37,6 +37,9 @@ import { decodeFlightDataStream, encodeTableToFlightData } from "../../../client
 import { checkIpcHeader, type IpcStreamState } from "../../../client/ipc-bounds.js"
 import type { FlightData } from "../../../gen/arrow/flight/Flight_pb.js"
 
+/** What the bounds walk throws, as opposed to apache-arrow failing on what it let through. */
+const BOUNDS_MESSAGE = "flight data header has a length outside its bytes"
+
 async function messagesOf(table: Table): Promise<FlightData[]> {
   const messages: FlightData[] = []
   for await (const message of encodeTableToFlightData(table)) {
@@ -256,7 +259,7 @@ describe("checkIpcHeader row counts", () => {
   // The bounds walk's refusal, not apache-arrow failing on the bytes after it let them through.
   const BOUNDS = expect.objectContaining({
     name: "FlightDecodeError",
-    message: "flight data header has a length outside its bytes"
+    message: BOUNDS_MESSAGE
   })
   const oneRow = (): Table => new Table({ id: vectorFromArray([1], new Int32()) })
   const last = (messages: FlightData[]): FlightData => messages[messages.length - 1]
@@ -393,6 +396,157 @@ describe("checkIpcHeader row counts", () => {
     const { batches: deep, error: deepError } = await decodeAll(await messagesOf(nested(3)))
     expect(deepError).toBeUndefined()
     expect(deep[0]?.numRows).toBe(1)
+  })
+})
+
+describe("checkIpcHeader with one length forged", () => {
+  /** Reads a flatbuffer's tables: what an offset points to, and where a table holds a field. */
+  function flatbuffer(header: Uint8Array): {
+    deref: (at: number) => number
+    field: (table: number, index: number) => number
+    /** The union member the message carries. */
+    member: number
+  } {
+    const view = new DataView(header.buffer, header.byteOffset, header.byteLength)
+    const deref = (at: number): number => at + view.getUint32(at, true)
+    const field = (table: number, index: number): number => {
+      const vtable = table - view.getInt32(table, true)
+      const offset = view.getUint16(vtable + 4 + 2 * index, true)
+      expect(offset).not.toBe(0)
+      return table + offset
+    }
+    return { deref, field, member: deref(field(deref(0), 2)) }
+  }
+
+  type Flatbuffer = ReturnType<typeof flatbuffer>
+  /** Where a header holds the length to forge. */
+  type Locate = (fb: Flatbuffer) => number
+
+  /** A schema with metadata on itself and its fields, then a dictionary and a record batch. */
+  async function tagged(): Promise<FlightData[]> {
+    const tags = vectorFromArray(["x", "y", "x"], new Dictionary(new Utf8(), new Int32()))
+    const lists = vectorFromArray([[1], [], [2]], new List(new Field("item", new Int32())))
+    const fields = [
+      new Field("tag", tags.type, true, new Map([["unit", "colour"]])),
+      new Field("list", lists.type, true)
+    ]
+    const schema = new Schema(fields, new Map([["source", "test"]]))
+    const children = [tags.data[0], lists.data[0]] as Data[]
+    const type = new Struct(fields)
+    const data = makeData({ type, length: 3, nullCount: 0, children })
+    const messages = await messagesOf(new Table(schema, new RecordBatch(schema, data)))
+    expect(messages).toHaveLength(3)
+    return messages
+  }
+
+  const column = ({ deref, field, member }: Flatbuffer, index: number): number =>
+    deref(deref(field(member, 1)) + 4 + 4 * index)
+  const pair = ({ deref }: Flatbuffer, metadata: number): number => deref(metadata + 4)
+  const fieldMetadata = (fb: Flatbuffer): number => fb.deref(fb.field(column(fb, 0), 6))
+  const schemaMetadata = (fb: Flatbuffer): number => fb.deref(fb.field(fb.member, 2))
+  const text = (fb: Flatbuffer, metadata: number, slot: number): number =>
+    fb.deref(fb.field(pair(fb, metadata), slot))
+  /** The record batch itself, or the one a dictionary batch holds. */
+  const inBatch =
+    (dictionary: boolean, locate: (fb: Flatbuffer, batch: number) => number): Locate =>
+    (fb) =>
+      locate(fb, dictionary ? fb.deref(fb.field(fb.member, 1)) : fb.member)
+  const nodes = (fb: Flatbuffer, batch: number): number => fb.deref(fb.field(batch, 1))
+  const buffers = (fb: Flatbuffer, batch: number): number => fb.deref(fb.field(batch, 2))
+
+  const COUNT = 0xffffffff
+  const pastBody = 2n ** 40n
+
+  const cases: [name: string, message: number, locate: Locate, value: number | bigint][] = [
+    ["the header table's offset", 0, ({ deref, field }) => field(deref(0), 2), COUNT],
+    ["a schema's field count", 0, ({ deref, field, member }) => deref(field(member, 1)), COUNT],
+    ["a field name's length", 0, (fb) => fb.deref(fb.field(column(fb, 0), 0)), COUNT],
+    ["a field's child count", 0, (fb) => fb.deref(fb.field(column(fb, 1), 5)), COUNT],
+    ["a field's metadata count", 0, fieldMetadata, COUNT],
+    ["a field metadata key's length", 0, (fb) => text(fb, fieldMetadata(fb), 0), COUNT],
+    ["a field metadata value's length", 0, (fb) => text(fb, fieldMetadata(fb), 1), COUNT],
+    ["a schema's metadata count", 0, schemaMetadata, COUNT],
+    ["a schema metadata key's length", 0, (fb) => text(fb, schemaMetadata(fb), 0), COUNT],
+    ["a schema metadata value's length", 0, (fb) => text(fb, schemaMetadata(fb), 1), COUNT],
+    ...[true, false].flatMap((dictionary): typeof cases => {
+      const kind = dictionary ? "a dictionary batch's" : "a record batch's"
+      const at = dictionary ? 1 : 2
+      const locate = (find: (fb: Flatbuffer, batch: number) => number): Locate =>
+        inBatch(dictionary, find)
+      return [
+        [`${kind} body length`, at, ({ deref, field }) => field(deref(0), 3), pastBody],
+        [`${kind} row count`, at, locate((fb, batch) => fb.field(batch, 0)), pastBody],
+        [`${kind} node count`, at, locate(nodes), COUNT],
+        [`${kind} node length`, at, locate((fb, batch) => nodes(fb, batch) + 4), pastBody],
+        [`${kind} null count`, at, locate((fb, batch) => nodes(fb, batch) + 12), pastBody],
+        [`${kind} buffer count`, at, locate(buffers), COUNT],
+        [`${kind} buffer offset`, at, locate((fb, batch) => buffers(fb, batch) + 4), pastBody],
+        [`${kind} negative buffer offset`, at, locate((fb, batch) => buffers(fb, batch) + 4), -8n],
+        [`${kind} buffer length`, at, locate((fb, batch) => buffers(fb, batch) + 12), pastBody],
+        [`${kind} negative buffer length`, at, locate((fb, batch) => buffers(fb, batch) + 12), -8n]
+      ]
+    })
+  ]
+
+  it("accepts the message each case forges", async () => {
+    const { batches, error } = await decodeAll(await tagged())
+    expect(error).toBeUndefined()
+    expect(batches[0]?.numRows).toBe(3)
+  })
+
+  it.each(cases)("refuses %s, before decoding it", async (_, at, locate, value) => {
+    const messages = await tagged()
+    const dataHeader = messages[at].dataHeader.slice()
+    const view = new DataView(dataHeader.buffer)
+    if (typeof value === "bigint") {
+      view.setBigInt64(locate(flatbuffer(dataHeader)), value, true)
+    } else {
+      view.setUint32(locate(flatbuffer(dataHeader)), value, true)
+    }
+    messages[at] = { ...messages[at], dataHeader }
+
+    expect(() => checkIpcHeader(dataHeader, messages[at].dataBody)).toThrow(BOUNDS_MESSAGE)
+    const { batches, error } = await decodeAll(messages)
+    expect(error).toBeInstanceOf(FlightDecodeError)
+    expect((error as Error).message).toBe(BOUNDS_MESSAGE)
+    expect(batches).toHaveLength(0)
+  })
+
+  /** A message with only `custom_metadata`, which apache-arrow never writes: one pair, "k" = "v". */
+  function customMetadata(): { header: Uint8Array; view: DataView; lengths: number[] } {
+    const header = new Uint8Array(72)
+    const view = new DataView(header.buffer)
+    view.setUint32(0, 20, true) // the message table
+    view.setUint16(4, 14, true) // its vtable: size, table size, then field 4 at offset 4
+    view.setUint16(6, 8, true)
+    view.setUint16(16, 4, true)
+    view.setInt32(20, 16, true)
+    view.setUint32(24, 4, true) // the vector of pairs
+    view.setUint32(28, 1, true)
+    view.setUint32(32, 12, true) // the pair's table
+    view.setUint16(36, 8, true) // its vtable: size, table size, key at 4, value at 8
+    view.setUint16(38, 12, true)
+    view.setUint16(40, 4, true)
+    view.setUint16(42, 8, true)
+    view.setInt32(44, 8, true)
+    view.setUint32(48, 8, true) // the key's string
+    view.setUint32(52, 12, true) // the value's string
+    view.setUint32(56, 1, true)
+    header[60] = 0x6b
+    view.setUint32(64, 1, true)
+    header[68] = 0x76
+    return { header, view, lengths: [28, 56, 64] }
+  }
+
+  it("refuses a message's own metadata count, key length and value length", () => {
+    const { header, view, lengths } = customMetadata()
+    expect(() => checkIpcHeader(header, new Uint8Array())).not.toThrow()
+    for (const at of lengths) {
+      expect(view.getUint32(at, true)).toBe(1)
+      view.setUint32(at, COUNT, true)
+      expect(() => checkIpcHeader(header, new Uint8Array()), String(at)).toThrow(BOUNDS_MESSAGE)
+      view.setUint32(at, 1, true)
+    }
   })
 })
 
