@@ -202,4 +202,95 @@ describe("flight data decoder properties", () => {
     ).catch((thrown: unknown) => thrown)
     expect(error).toBeInstanceOf(FlightDecodeError)
   })
+
+  /** A message as the IPC stream format frames it: marker, size, padded header, body. */
+  function framed({ dataHeader, dataBody }: FlightData): Uint8Array {
+    const padded = Math.ceil(dataHeader.length / 8) * 8
+    const bytes = new Uint8Array(8 + padded + dataBody.length)
+    const view = new DataView(bytes.buffer)
+    view.setUint32(0, 0xffffffff, true)
+    view.setInt32(4, padded, true)
+    bytes.set(dataHeader, 8)
+    bytes.set(dataBody, 8 + padded)
+    return bytes
+  }
+
+  /** `header` declaring a body of `length` bytes. */
+  function withBodyLength(header: Uint8Array, length: number): Uint8Array {
+    const patched = Uint8Array.from(header)
+    const view = new DataView(patched.buffer)
+    const message = view.getUint32(0, true)
+    const vtable = message - view.getInt32(message, true)
+    view.setBigInt64(message + view.getUint16(vtable + 10, true), BigInt(length), true)
+    return patched
+  }
+
+  const idsAndNames = (rows: { id: number; name: string }[]): ReturnType<typeof tableFromArrays> =>
+    tableFromArrays({
+      id: Int32Array.from(rows.map((row) => row.id)),
+      name: rows.map((row) => row.name)
+    })
+
+  it("never decodes messages appended to a body", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        arbRows,
+        fc.array(arbRows, { minLength: 1, maxLength: 3 }),
+        fc.nat(),
+        async (rows, smuggled, which) => {
+          const messages = await collect(idsAndNames(rows))
+          const extra = (
+            await Promise.all(smuggled.map(async (more) => collect(idsAndNames(more))))
+          ).flat()
+          const at = which % messages.length
+          const target = messages[at]
+          const body = Uint8Array.from(
+            [target.dataBody, ...extra.map(framed)].flatMap((part) => Array.from(part))
+          )
+
+          // The header's body length still covers only its own buffers
+          const appended = messages.with(at, flightData(target.dataHeader, body))
+          const refused = await decodeFlightDataToTable(streamOf(appended)).catch(
+            (thrown: unknown) => thrown
+          )
+          expect(refused).toBeInstanceOf(FlightDecodeError)
+
+          // A batch whose header claims them too holds them as padding, not as rows
+          if (at > 0) {
+            const claimed = flightData(withBodyLength(target.dataHeader, body.length), body)
+            const decoded = await decodeFlightDataToTable(streamOf(messages.with(at, claimed)))
+            expect(decoded.toArray().map((row) => ({ ...row }))).toEqual(rows)
+          }
+        }
+      ),
+      { ...replay(), numRuns: 50 }
+    )
+  })
+
+  it("decodes headers padded to 4 bytes past a multiple of 8 as it does aligned ones", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        arbRows,
+        fc.array(fc.option(fc.nat({ max: 3 })), { minLength: 1, maxLength: 4 }),
+        async (rows, padding) => {
+          const messages = await collect(idsAndNames(rows))
+          const unaligned = messages.map((message, index) => {
+            const extra = padding[index % padding.length]
+            if (extra === null) {
+              return message
+            }
+            // Trailing zeros leave the flatbuffer valid, as a 4-byte-aligned builder would
+            const short = (12 - (message.dataHeader.length % 8)) % 8
+            const header = new Uint8Array(message.dataHeader.length + short + 8 * extra)
+            header.set(message.dataHeader)
+            expect(header.length % 8).toBe(4)
+            return flightData(header, message.dataBody)
+          })
+          const decoded = await decodeFlightDataToTable(streamOf(unaligned))
+          expect(decoded.toArray().map((row) => ({ ...row }))).toEqual(rows)
+        }
+      ),
+      replay()
+    )
+  })
 })
