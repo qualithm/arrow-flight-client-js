@@ -540,6 +540,14 @@ bun run bench      # Server benchmarks (requires Flight server)
 bun run bench:ipc  # Arrow IPC benchmarks
 ```
 
+### Bundle size
+
+```bash
+bun run build
+bun run analyze:bundle           # Fails when a bundle is over bundle-budget.json
+bun run analyze:bundle --update  # Accepts the current sizes as the budget
+```
+
 ## License
 
 Apache-2.0
