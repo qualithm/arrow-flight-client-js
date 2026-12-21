@@ -11,6 +11,9 @@
  * Then installs the tarball with npm, as a consumer would, next to the newest
  * release each peer range allows, and repeats the check in Node.js.
  *
+ * Also checks that the package refuses to load under the conditions browser and
+ * Worker bundlers resolve with, and that its types stand on its own dependencies.
+ *
  * Run after `bun run build` with: bun run scripts/validate-runtime.ts
  */
 
@@ -225,6 +228,17 @@ process.exit(failed > 0 ? 1 : 0);
 `.trim()
 }
 
+/** Imports every entry point's values by name, and reports the error loading them throws. */
+function getRefusalCode(packageName: string, names: Record<string, string[]>): string {
+  return Object.entries(names)
+    .map(([specifier, exported], index) => {
+      const imports = exported.map((name) => `${name} as ${name}${String(index)}`).join(", ")
+      const uses = exported.map((name) => `${name}${String(index)}`).join(", ")
+      return `import { ${imports} } from "${packageName}${specifier.slice(1)}"\nconsole.log(${uses})`
+    })
+    .join("\n")
+}
+
 // ── Runtime Detection ─────────────────────────────────────────────────
 
 type RuntimeInfo = {
@@ -304,17 +318,20 @@ async function runChecked(command: string, args: string[], cwd: string): Promise
 
 // ── Setup ─────────────────────────────────────────────────────────────
 
+/** The packed build, and the pinned version of each of its direct runtime dependencies. */
+type PackedBuild = { packageName: string; tarball: string; expected: Record<string, string> }
+
 /**
  * Packs the build and installs the tarball into `projectDir`, pinning every
  * runtime dependency to its bun.lock version.
  *
- * @returns the pinned versions of the direct runtime dependencies
+ * @returns the packed build
  */
 async function installPackedBuild(
   root: string,
   tmpDir: string,
   projectDir: string
-): Promise<{ packageName: string; tarball: string; expected: Record<string, string> }> {
+): Promise<PackedBuild> {
   const pkg = JSON.parse(await readFile(join(root, "package.json"), "utf8")) as PackageJson
   const lock = Bun.JSONC.parse(await readFile(join(root, "bun.lock"), "utf8")) as BunLock
   const pinned = lockedRuntimeClosure(pkg, lock)
@@ -358,7 +375,10 @@ async function installPackedBuild(
   await copyFile(join(root, "bunfig.toml"), join(projectDir, "bunfig.toml"))
   await runChecked("bun", ["install", "--linker", "hoisted", "--ignore-scripts"], projectDir)
 
-  const direct = [...Object.keys(pkg.dependencies ?? {}), ...Object.keys(peers)]
+  // A types package has no entry point to resolve
+  const direct = [...Object.keys(pkg.dependencies ?? {}), ...Object.keys(peers)].filter(
+    (name) => !name.startsWith("@types/")
+  )
   const expected = Object.fromEntries(direct.map((name) => [name, pinned.get(name) ?? ""]))
   return { packageName: pkg.name, tarball, expected }
 }
@@ -403,6 +423,112 @@ async function installWithNewestPeers(
   return peers
 }
 
+/** The conditions a browser or Worker bundler resolves with. */
+const REFUSED_CONDITIONS = ["browser", "workerd", "worker"]
+
+/**
+ * Checks that each of the package's entry points throws the error naming the
+ * supported runtimes, imported under each refused condition by Node.js and in a
+ * browser bundle.
+ *
+ * @returns what did not throw it
+ */
+async function checkRefusal(packageName: string, projectDir: string): Promise<string[]> {
+  const problems: string[] = []
+  const listing = join(projectDir, "exports.mjs")
+  await writeFile(
+    listing,
+    `const names = async (from) => Object.keys(await import(from)).sort()
+console.log(JSON.stringify({ ".": await names("${packageName}"), "./testing": await names("${packageName}/testing") }))
+`
+  )
+  const names = JSON.parse(await runChecked("node", [listing], projectDir)) as Record<
+    string,
+    string[]
+  >
+
+  for (const [entry, exported] of Object.entries(names)) {
+    const file = join(projectDir, `refused${entry === "." ? "" : "-testing"}.mjs`)
+    await writeFile(file, getRefusalCode(packageName, { [entry]: exported }))
+    const expectRefusal = async (how: string, args: string[]): Promise<void> => {
+      const { success, output } = await run("node", args, projectDir)
+      if (success || !/FlightError: .*browser or Worker.*Node\.js, Bun or Deno/.test(output)) {
+        problems.push(`${entry} ${how}: ${output.slice(0, 500)}`)
+      }
+    }
+    for (const condition of REFUSED_CONDITIONS) {
+      await expectRefusal(`under ${condition}`, [`--conditions=${condition}`, file])
+    }
+
+    const outdir = join(projectDir, "browser-bundle")
+    const { outputs } = await Bun.build({ entrypoints: [file], outdir, target: "browser" })
+    const bundle = await readFile(outputs[0].path, "utf8")
+    if (/["']node:/.test(bundle)) {
+      problems.push(`${entry} bundled for a browser still imports a node: module`)
+    }
+    await expectRefusal("bundled for a browser", [outputs[0].path])
+  }
+  return problems
+}
+
+/**
+ * Type-checks an import of each entry point where the package sees only the
+ * dependencies it declares, in a project with no `types` of its own.
+ *
+ * @returns the errors in the package's declarations or the import itself
+ */
+async function checkTypes(
+  root: string,
+  { packageName, tarball, expected }: PackedBuild,
+  projectDir: string
+): Promise<string[]> {
+  const pkg = JSON.parse(await readFile(join(root, "package.json"), "utf8")) as PackageJson
+  const peers = Object.fromEntries(
+    Object.keys(pkg.peerDependencies ?? {}).map((name) => [name, expected[name]])
+  )
+  await mkdir(projectDir)
+  await writeFile(
+    join(projectDir, "package.json"),
+    JSON.stringify({
+      name: "validate-types",
+      private: true,
+      type: "module",
+      dependencies: { [packageName]: `file:${tarball}`, ...peers }
+    })
+  )
+  await copyFile(join(root, "bunfig.toml"), join(projectDir, "bunfig.toml"))
+  await runChecked("bun", ["install", "--linker", "isolated", "--ignore-scripts"], projectDir)
+  // Bun's fallback folder, where a package would find what it forgot to declare
+  await rm(join(projectDir, "node_modules", ".bun", "node_modules"), { recursive: true })
+  await writeFile(
+    join(projectDir, "types.mts"),
+    `import * as client from "${packageName}"
+import * as testing from "${packageName}/testing"
+void [client, testing]
+`
+  )
+  await writeFile(
+    join(projectDir, "tsconfig.json"),
+    JSON.stringify({
+      compilerOptions: {
+        lib: ["es2023"],
+        module: "nodenext",
+        noEmit: true,
+        strict: true,
+        target: "es2023",
+        types: []
+      },
+      files: ["types.mts"]
+    })
+  )
+  const tsc = join(root, "node_modules", "typescript", "bin", "tsc")
+  const { output } = await run("node", [tsc, "--pretty", "false"], projectDir)
+  // An error inside a dependency's own types is not this package's
+  return output
+    .split("\n")
+    .filter((line) => line.startsWith("types.mts") || line.includes(`${packageName}/`))
+}
+
 // ── Main ──────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
@@ -437,11 +563,8 @@ async function main(): Promise<void> {
 
   try {
     const projectDir = join(tmpDir, "project")
-    const { packageName, tarball, expected } = await installPackedBuild(
-      process.cwd(),
-      tmpDir,
-      projectDir
-    )
+    const packed = await installPackedBuild(process.cwd(), tmpDir, projectDir)
+    const { packageName, tarball, expected } = packed
     console.log(`Installed the packed ${packageName} with bun.lock versions:`)
     for (const [name, version] of Object.entries(expected)) {
       console.log(`  ${name}@${version}`)
@@ -468,6 +591,23 @@ async function main(): Promise<void> {
         failed++
       }
       console.log(`  ${result.output.split("\n").join("\n  ")}`)
+    }
+
+    for (const [name, check] of [
+      ["Browser and Worker refusal", async () => checkRefusal(packageName, projectDir)],
+      [
+        "Types without undeclared dependencies",
+        async () => checkTypes(process.cwd(), packed, join(tmpDir, "types"))
+      ]
+    ] as const) {
+      const problems = await check()
+      console.log(`${name}: ${problems.length === 0 ? "✓ PASS" : "✗ FAIL"}`)
+      if (problems.length === 0) {
+        passed++
+      } else {
+        failed++
+        console.log(`  ${problems.join("\n  ")}`)
+      }
     }
 
     const peersDir = join(tmpDir, "newest-peers")
