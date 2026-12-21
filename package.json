@@ -1,7 +1,7 @@
 {
   "name": "@qualithm/arrow-flight-client",
-  "version": "0.11.2",
-  "description": "Unified Arrow Flight and Flight SQL client for JavaScript and TypeScript runtimes.",
+  "version": "0.12.0",
+  "description": "Server-side Arrow Flight and Flight SQL client for JavaScript and TypeScript.",
   "private": false,
   "type": "module",
   "keywords": [
@@ -12,7 +12,9 @@
     "apache-arrow",
     "typescript"
   ],
-  "sideEffects": false,
+  "sideEffects": [
+    "./dist/unsupported.js"
+  ],
   "license": "Apache-2.0",
   "author": "Qualithm",
   "repository": {
@@ -28,6 +30,9 @@
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
+      "browser": "./dist/unsupported.js",
+      "workerd": "./dist/unsupported.js",
+      "worker": "./dist/unsupported.js",
       "bun": "./dist/index.js",
       "deno": "./dist/index.js",
       "node": "./dist/index.js",
@@ -35,6 +40,9 @@
       "types": "./dist/index.d.ts"
     },
     "./testing": {
+      "browser": "./dist/unsupported.js",
+      "workerd": "./dist/unsupported.js",
+      "worker": "./dist/unsupported.js",
       "bun": "./dist/testing/index.js",
       "deno": "./dist/testing/index.js",
       "node": "./dist/testing/index.js",
@@ -80,7 +88,8 @@
   "dependencies": {
     "@bufbuild/protobuf": "^2.17.0",
     "@connectrpc/connect": "^2.3.0",
-    "@connectrpc/connect-node": "^2.3.0"
+    "@connectrpc/connect-node": "^2.3.0",
+    "@types/node": "^24.0.3"
   },
   "peerDependencies": {
     "apache-arrow": "^21.1.0"

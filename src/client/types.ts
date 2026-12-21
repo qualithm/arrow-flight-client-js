@@ -1,3 +1,6 @@
+// Kept in the published types, which name node:http2 and Buffer
+/// <reference types="node" preserve="true" />
+
 import type * as http2 from "node:http2"
 
 import type { Compression } from "@connectrpc/connect/protocol"
