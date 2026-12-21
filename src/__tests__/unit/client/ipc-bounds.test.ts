@@ -300,7 +300,7 @@ describe("checkIpcHeader row counts", () => {
   })
 
   it("refuses Utf8 offsets too short for their rows", async () => {
-    const table = new Table({ name: vectorFromArray(["a", "b"]) })
+    const table = new Table({ name: vectorFromArray(["a", "b"], new Utf8()) })
     const { error } = await decodeAll(await patched(table, { rows: 9n, length: 9n }))
     expect(error).toEqual(BOUNDS)
   })
@@ -547,6 +547,157 @@ describe("checkIpcHeader with one length forged", () => {
       expect(() => checkIpcHeader(header, new Uint8Array()), String(at)).toThrow(BOUNDS_MESSAGE)
       view.setUint32(at, 1, true)
     }
+  })
+})
+
+describe("checkIpcHeader with rows, nodes and buffers that disagree", () => {
+  const ints = (...values: (number | null)[]): Vector => vectorFromArray(values, new Int32())
+
+  /** The state a stream of `table` has once its schema is read, and the stream's batch. */
+  async function opened(table: Table): Promise<{ state: IpcStreamState; batch: FlightData }> {
+    const [schema, batch] = await messagesOf(table)
+    const state: IpcStreamState = {}
+    checkIpcHeader(schema.dataHeader, schema.dataBody, state)
+    return { state, batch }
+  }
+
+  /** `header` with the length of its batch's buffer `index` rewritten. */
+  function withBufferLength(header: Uint8Array, index: number, length: number): Uint8Array {
+    const forged = header.slice()
+    const view = new DataView(forged.buffer)
+    // The buffers field follows the nodes field in the batch's table
+    const deref = (at: number): number => at + view.getUint32(at, true)
+    const field = (table: number, slot: number): number =>
+      table + view.getUint16(table - view.getInt32(table, true) + 4 + 2 * slot, true)
+    const buffers = deref(field(deref(field(deref(0), 2)), 2))
+    view.setBigInt64(buffers + 4 + 16 * index + 8, BigInt(length), true)
+    return forged
+  }
+
+  it("refuses a validity bitmap with too few bits, whether or not the column has nulls", async () => {
+    for (const [column, enough] of [
+      [ints(1, null, 3, 4, 5, 6, 7, 8), 1],
+      [ints(1, null, 3, 4, 5, 6, 7, 8, 9), 2],
+      [ints(1, 2, 3, 4, 5, 6, 7, 8, 9), 2]
+    ] as const) {
+      const { state, batch } = await opened(new Table({ id: column }))
+      const check = (length: number) => () =>
+        checkIpcHeader(withBufferLength(batch.dataHeader, 0, length), batch.dataBody, state)
+      expect(check(enough)).not.toThrow()
+      expect(check(enough - 1), String(column.nullCount)).toThrow(BOUNDS_MESSAGE)
+    }
+  })
+
+  // The bytes two rows of each type need in the buffer after the validity bitmap
+  const widths: [name: string, column: Vector, bytes: number][] = [
+    ["Float64", vectorFromArray([1.5, 2.5], new Float64()), 16],
+    ["Float32", vectorFromArray([1, 2], new Float32()), 8],
+    ["Bool", vectorFromArray([true, false], new Bool()), 1],
+    ["DateDay", vectorFromArray([new Date(0), new Date(0)], new DateDay()), 8],
+    ["DateMillisecond", vectorFromArray([new Date(0), new Date(1)], new DateMillisecond()), 16],
+    ["Time32", vectorFromArray([1, 2], new TimeMillisecond()), 8],
+    ["Timestamp", vectorFromArray([1, 2], new TimestampMillisecond()), 16],
+    ["Duration", vectorFromArray([1n, 2n], new Duration(TimeUnit.SECOND)), 16],
+    ["Int64", vectorFromArray([1n, 2n], new Int64()), 16],
+    ["Dictionary", vectorFromArray(["a", "b"], new Dictionary(new Utf8(), new Int32())), 8],
+    [
+      "FixedSizeBinary",
+      vectorFromArray([new Uint8Array(3), new Uint8Array(3)], new FixedSizeBinary(3)),
+      6
+    ],
+    ["Utf8", vectorFromArray(["a", "bc"], new Utf8()), 12],
+    ["LargeUtf8", vectorFromArray(["a", "bc"], new LargeUtf8()), 24],
+    ["List", vectorFromArray([[1], [2]], new List(new Field("item", new Int32()))), 12]
+  ]
+
+  it.each(widths)("holds a %s buffer to the exact size of its rows", async (_, column, bytes) => {
+    const messages = await messagesOf(new Table({ c: column }))
+    const state: IpcStreamState = {}
+    checkIpcHeader(messages[0].dataHeader, messages[0].dataBody, state)
+    const { dataHeader, dataBody } = messages[messages.length - 1]
+    expect(() => {
+      checkIpcHeader(withBufferLength(dataHeader, 1, bytes), dataBody, state)
+    }).not.toThrow()
+    expect(() => {
+      checkIpcHeader(withBufferLength(dataHeader, 1, bytes - 1), dataBody, state)
+    }).toThrow(BOUNDS_MESSAGE)
+  })
+
+  it("refuses a nested node with more rows than the body has bits, without a schema", async () => {
+    const list = vectorFromArray([[1], [2]], new List(new Field("item", new Int32())))
+    const batch = (await patched(new Table({ list }), { node: 1, length: 2n ** 40n }))[1]
+    expect(() => {
+      checkIpcHeader(batch.dataHeader, batch.dataBody)
+    }).toThrow(BOUNDS_MESSAGE)
+  })
+
+  it("refuses any top-level node with more rows than its batch", async () => {
+    const table = new Table({ a: ints(1), b: ints(2) })
+    const { state } = await opened(table)
+    // The second column's buffer has room for both rows
+    const batch = (await patched(table, { node: 1, length: 2n }))[1]
+    expect(() => {
+      checkIpcHeader(batch.dataHeader, batch.dataBody, state)
+    }).toThrow(BOUNDS_MESSAGE)
+  })
+
+  it("refuses a batch whose buffers or nodes alone don't match its schema", async () => {
+    const int = await opened(new Table({ c: ints(1) }))
+    const text = await opened(new Table({ c: vectorFromArray(["a"], new Utf8()) }))
+    const nulls = vectorFromArray([null], new Null())
+    const intAndNull = await opened(new Table({ c: ints(1), d: nulls }))
+    for (const [name, { state }, { batch }] of [
+      ["a buffer too few", text, int],
+      ["a buffer too many", int, text],
+      ["a node too few", intAndNull, int],
+      ["a node too many", int, intAndNull]
+    ] as const) {
+      const check = (): number => checkIpcHeader(batch.dataHeader, batch.dataBody, state)
+      expect(check, name).toThrow(BOUNDS_MESSAGE)
+    }
+  })
+
+  /** A record batch header with no nodes or buffers and an 8-byte body, which no writer sends. */
+  function bareBatch(batch: { rows: number; version?: number; compressed?: boolean }): Uint8Array {
+    const header = new Uint8Array(80)
+    const view = new DataView(header.buffer)
+    const u16s = (at: number, ...values: number[]): void => {
+      values.forEach((value, index) => {
+        view.setUint16(at + 2 * index, value, true)
+      })
+    }
+    view.setUint32(0, 16, true) // the message table
+    u16s(4, 12, 24, 4, 6, 8, 16) // its vtable: version, header type, header, body length
+    view.setInt32(16, 12, true)
+    view.setInt16(20, batch.version ?? 4, true)
+    header[22] = 3 // RecordBatch
+    view.setUint32(24, 32, true)
+    view.setBigInt64(32, 8n, true)
+    u16s(40, 12, 16, 8, 0, 0, batch.compressed === true ? 4 : 0) // the batch's vtable
+    view.setInt32(56, 16, true)
+    view.setUint32(60, 16, true) // its compression table
+    view.setBigInt64(64, BigInt(batch.rows), true)
+    u16s(72, 4, 4)
+    view.setInt32(76, 4, true)
+    return header
+  }
+
+  it("holds a compressed batch to a fixed row count, and any other to its body", () => {
+    const check = (batch: Parameters<typeof bareBatch>[0]) => () =>
+      checkIpcHeader(bareBatch(batch), new Uint8Array(8))
+    expect(check({ rows: 64 })).not.toThrow()
+    expect(check({ rows: 65 })).toThrow(BOUNDS_MESSAGE)
+    expect(check({ rows: 2 ** 24, compressed: true })).not.toThrow()
+    expect(check({ rows: 2 ** 24 + 1, compressed: true })).toThrow(BOUNDS_MESSAGE)
+  })
+
+  it("checks buffers against the schema only uncompressed, from metadata V5", async () => {
+    const { state } = await opened(new Table({ c: ints(1) }))
+    const check = (batch: Omit<Parameters<typeof bareBatch>[0], "rows">) => () =>
+      checkIpcHeader(bareBatch({ rows: 1, ...batch }), new Uint8Array(8), state)
+    expect(check({})).toThrow(BOUNDS_MESSAGE)
+    expect(check({ compressed: true })).not.toThrow()
+    expect(check({ version: 3 })).not.toThrow()
   })
 })
 
