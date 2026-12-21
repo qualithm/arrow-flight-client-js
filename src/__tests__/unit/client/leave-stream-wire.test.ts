@@ -25,12 +25,14 @@ import {
   PutResultSchema,
   ResultSchema
 } from "../../../gen/arrow/flight/Flight_pb.js"
+import { createIntegerTable, tableToFlightData } from "../../../testing/index.js"
 
 const CANCEL = http2.constants.NGHTTP2_CANCEL
 const NO_ERROR = http2.constants.NGHTTP2_NO_ERROR
 
 const FINITE = { ticket: new Uint8Array([0]) }
 const ENDLESS = { ticket: new Uint8Array([1]) }
+const ENDLESS_ROWS = { ticket: new Uint8Array([2]) }
 
 /** Yields `item` until the call is cancelled. */
 async function* endless<T>(item: T, signal: AbortSignal): AsyncGenerator<T> {
@@ -41,10 +43,13 @@ async function* endless<T>(item: T, signal: AbortSignal): AsyncGenerator<T> {
 }
 
 let rejectOnce = false
+let queryTicket = ENDLESS
+/** The record batches the server has sent for ENDLESS_ROWS. */
+let batchesSent = 0
 
 function routes(router: ConnectRouter): void {
   router.service(FlightService, {
-    getFlightInfo: () => create(FlightInfoSchema, { endpoint: [{ ticket: ENDLESS }] }),
+    getFlightInfo: () => create(FlightInfoSchema, { endpoint: [{ ticket: queryTicket }] }),
     listFlights: (_request, { signal }) => endless(create(FlightInfoSchema), signal),
     listActions: (_request, { signal }) => endless(create(ActionTypeSchema), signal),
     doAction: (_request, { signal }) => endless(create(ResultSchema), signal),
@@ -52,6 +57,15 @@ function routes(router: ConnectRouter): void {
       if (rejectOnce) {
         rejectOnce = false
         throw new ConnectError("expired", Code.Unauthenticated)
+      }
+      if (ticket[0] === ENDLESS_ROWS.ticket[0]) {
+        const [schema, batch] = await tableToFlightData(createIntegerTable(3))
+        yield schema
+        for await (const message of endless(batch, signal)) {
+          batchesSent++
+          yield message
+        }
+        return
       }
       // Not valid Arrow IPC, so a decoder fails on the first message
       const message = create(FlightDataSchema, { dataHeader: new Uint8Array(16).fill(0xee) })
@@ -85,6 +99,8 @@ beforeAll(async () => {
 
 afterEach(() => {
   closed.length = 0
+  queryTicket = ENDLESS
+  batchesSent = 0
 })
 
 afterAll(async () => {
@@ -150,6 +166,21 @@ describe("leaving a stream before its end", () => {
       FlightDecodeError
     )
     await expectClosed(["DoGet", CANCEL])
+  })
+
+  it("yields a query's first batch before its result ends, and cancels it on break", async () => {
+    queryTicket = ENDLESS_ROWS
+    const rows: number[] = []
+    for await (const batch of new FlightSqlClient(client).queryBatches("SELECT 1")) {
+      rows.push(batch.numRows)
+      break
+    }
+    expect(rows).toEqual([3])
+    await expectClosed(["GetFlightInfo", NO_ERROR], ["DoGet", CANCEL])
+
+    const sent = batchesSent
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(batchesSent).toBe(sent)
   })
 
   it("cancels a Flight SQL query when decoding its result fails", async () => {
