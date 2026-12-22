@@ -882,4 +882,7 @@ async function main(): Promise<void> {
   console.log("Benchmarks complete.")
 }
 
-main().catch(console.error)
+main().catch((error: unknown) => {
+  console.error(error)
+  process.exit(1)
+})

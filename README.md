@@ -13,7 +13,7 @@ HTTP/2 to any Apache Arrow Flight or Flight SQL server.
 - **Flight SQL** — SQL queries, prepared statements, transactions, and database metadata
 - **Authentication** — Bearer tokens, mTLS, Flight Handshake (BasicAuth), and rotating credentials
 - **Arrow IPC** — Encode/decode Apache Arrow data for streaming transfers
-- **Server runtimes** — Node.js 22+, Bun and Deno. It needs `node:http2`, so importing it in a
+- **Server runtimes** — Node.js 22.12+, Bun and Deno. It needs `node:http2`, so importing it in a
   browser or a Worker throws a `FlightError` that says so
 
 ## Installation
@@ -482,7 +482,7 @@ bun run examples/flight-client.ts
 
 ### Prerequisites
 
-- [Bun](https://bun.sh/) (recommended), Node.js 22+, or [Deno](https://deno.land/)
+- [Bun](https://bun.sh/) (recommended), Node.js 22.12+, or [Deno](https://deno.land/)
 - [buf](https://buf.build/docs/installation) — required only to regenerate Protocol Buffers bindings
   from `proto/` (`brew install bufbuild/buf/buf`)
 
