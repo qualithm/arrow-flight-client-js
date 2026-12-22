@@ -5,8 +5,9 @@
  * large result sets, prepared statements, transactions, and database metadata.
  *
  * Requires a running Arrow Flight SQL server.
- * Set `FLIGHT_HOST`, `FLIGHT_PORT`, `FLIGHT_TLS`, and `FLIGHT_BEARER_TOKEN`
- * to configure the connection.
+ * Set `FLIGHT_HOST`, `FLIGHT_PORT` and `FLIGHT_TLS` to configure the connection, and
+ * `FLIGHT_BEARER_TOKEN`, or `FLIGHT_USERNAME` and `FLIGHT_PASSWORD`, to sign in. The
+ * defaults fit a sagitta server with its test fixtures.
  *
  * @example
  * ```bash
@@ -19,7 +20,9 @@
 import {
   createFlightSqlClient,
   FlightConnectionError,
-  FlightError
+  FlightError,
+  FlightServerError,
+  FlightStatusCode
 } from "@qualithm/arrow-flight-client"
 import { tableFromArrays } from "apache-arrow"
 
@@ -27,15 +30,23 @@ const host = process.env.FLIGHT_HOST ?? "localhost"
 const port = parseInt(process.env.FLIGHT_PORT ?? "50051", 10)
 const tls = process.env.FLIGHT_TLS === "true"
 const bearerToken = process.env.FLIGHT_BEARER_TOKEN
+const username = process.env.FLIGHT_USERNAME ?? "admin"
+const password = process.env.FLIGHT_PASSWORD ?? "admin123"
+
+// A name no other run uses
+const exampleTable = `test.example_${String(Date.now())}`
 
 const url = `${tls ? "https" : "http"}://${host}:${String(port)}`
 
 const client = createFlightSqlClient({
   url,
-  auth: bearerToken !== undefined ? { type: "bearer", token: bearerToken } : undefined
+  auth:
+    bearerToken !== undefined
+      ? { type: "bearer", token: bearerToken }
+      : { type: "basic", credentials: { username, password } }
 })
 
-console.log(`Connected to: ${url}`)
+console.log(`Server: ${url}`)
 
 // Execute a simple query and print results.
 async function simpleQuery(): Promise<void> {
@@ -51,7 +62,7 @@ async function simpleQuery(): Promise<void> {
     for (let i = 0; i < table.numRows; i++) {
       const row: Record<string, unknown> = {}
       for (let j = 0; j < table.schema.fields.length; j++) {
-        row[table.schema.fields[j].name] = table.getChildAt(j)?.get(i)
+        row[table.schema.fields[j].name] = String(table.getChildAt(j)?.get(i))
       }
       console.log(`Row ${String(i)}: ${JSON.stringify(row)}`)
     }
@@ -69,7 +80,7 @@ async function streamingQuery(): Promise<void> {
     let totalRows = 0
     let batchCount = 0
 
-    for await (const batch of client.queryBatches("SELECT * FROM large_table LIMIT 1000")) {
+    for await (const batch of client.queryBatches("SELECT * FROM test.large LIMIT 1000")) {
       batchCount++
       totalRows += batch.numRows
       console.log(`Batch ${String(batchCount)}: ${String(batch.numRows)} rows`)
@@ -87,12 +98,15 @@ async function preparedStatement(): Promise<void> {
 
   try {
     // Prepare a statement for reuse
-    const stmt = await client.prepare("SELECT * FROM users WHERE id = ?")
+    const stmt = await client.prepare("SELECT * FROM test.integers WHERE id = ?")
 
     console.log(`Statement prepared (handle: ${String(stmt.handle.length)} bytes)`)
 
     // Bind a value to the placeholder and execute
-    const table = await client.executePrepared(stmt, tableFromArrays({ id: [42] }).batches)
+    const table = await client.executePrepared(
+      stmt,
+      tableFromArrays({ id: BigInt64Array.from([42n]) }).batches
+    )
     console.log(`Result: ${String(table.numRows)} rows`)
 
     // Always close prepared statements when done
@@ -108,20 +122,29 @@ async function transaction(): Promise<void> {
   console.log("\n--- Transaction ---")
 
   try {
-    // Begin a transaction
-    const txn = await client.beginTransaction()
+    // Begin a transaction. A server without them refuses here, before anything is written
+    const txn = await client.beginTransaction().catch((error: unknown) => {
+      if (FlightServerError.isError(error) && error.code === FlightStatusCode.Unimplemented) {
+        return undefined
+      }
+      throw error
+    })
+    if (txn === undefined) {
+      console.log("The server does not support transactions")
+      return
+    }
     console.log(`Transaction started (id: ${String(txn.id.length)} bytes)`)
 
     try {
       // Execute updates within the transaction
       const result1 = await client.executeUpdate(
-        "INSERT INTO accounts (id, balance) VALUES (1, 1000)",
+        `INSERT INTO ${exampleTable} (name, email) VALUES ('Bob', 'bob@example.com')`,
         { transactionId: txn.id }
       )
       console.log(`Insert 1: ${String(result1.recordCount)} rows affected`)
 
       const result2 = await client.executeUpdate(
-        "INSERT INTO accounts (id, balance) VALUES (2, 500)",
+        `INSERT INTO ${exampleTable} (name, email) VALUES ('Eve', 'eve@example.com')`,
         { transactionId: txn.id }
       )
       console.log(`Insert 2: ${String(result2.recordCount)} rows affected`)
@@ -177,6 +200,20 @@ async function databaseMetadata(): Promise<void> {
   }
 }
 
+// Run `use` with a table of the example's own, dropped once it is done.
+async function withExampleTable(use: () => Promise<void>): Promise<void> {
+  try {
+    await client.executeUpdate(`CREATE TABLE ${exampleTable} (name VARCHAR, email VARCHAR)`)
+    try {
+      await use()
+    } finally {
+      await client.executeUpdate(`DROP TABLE ${exampleTable}`)
+    }
+  } catch (error) {
+    handleError(error)
+  }
+}
+
 // Execute INSERT, UPDATE, and DELETE statements.
 async function executeUpdate(): Promise<void> {
   console.log("\n--- Execute update ---")
@@ -184,26 +221,29 @@ async function executeUpdate(): Promise<void> {
   try {
     // INSERT
     const insertResult = await client.executeUpdate(
-      "INSERT INTO users (name, email) VALUES ('Alice', 'alice@example.com')"
+      `INSERT INTO ${exampleTable} (name, email) VALUES ('Alice', 'alice@example.com')`
     )
     console.log(`Inserted ${String(insertResult.recordCount)} row(s)`)
 
     // UPDATE
     const updateResult = await client.executeUpdate(
-      "UPDATE users SET email = 'alice.new@example.com' WHERE name = 'Alice'"
+      `UPDATE ${exampleTable} SET email = 'alice.new@example.com' WHERE name = 'Alice'`
     )
     console.log(`Updated ${String(updateResult.recordCount)} row(s)`)
 
     // DELETE
-    const deleteResult = await client.executeUpdate("DELETE FROM users WHERE name = 'Alice'")
+    const deleteResult = await client.executeUpdate(
+      `DELETE FROM ${exampleTable} WHERE name = 'Alice'`
+    )
     console.log(`Deleted ${String(deleteResult.recordCount)} row(s)`)
   } catch (error) {
     handleError(error)
   }
 }
 
-// Handle flight errors with type narrowing.
+// Report a flight error by its type, and fail the run without stopping it.
 function handleError(error: unknown): void {
+  process.exitCode = 1
   if (FlightConnectionError.isError(error)) {
     console.error(`connection error: ${error.message}`)
   } else if (FlightError.isError(error)) {
@@ -216,16 +256,27 @@ function handleError(error: unknown): void {
 async function main(): Promise<void> {
   console.log("=== Flight SQL Client ===\n")
   try {
+    // A bearer token goes with every call. A username and password are exchanged for one first
+    if (bearerToken === undefined) {
+      await client.authenticate()
+    }
     await simpleQuery()
     await databaseMetadata()
     await streamingQuery()
     await preparedStatement()
-    await transaction()
-    await executeUpdate()
+    await withExampleTable(async () => {
+      await transaction()
+      await executeUpdate()
+    })
   } finally {
     client.close()
   }
-  console.log("\nDone.")
+  if (process.exitCode === undefined) {
+    console.log("\nDone.")
+  }
 }
 
-main().catch(console.error)
+main().catch((error: unknown) => {
+  console.error(error)
+  process.exit(1)
+})
