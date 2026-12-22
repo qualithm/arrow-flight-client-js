@@ -5,8 +5,9 @@
  * metadata, fetching data with doGet, and uploading data with doPut.
  *
  * Requires a running Arrow Flight server.
- * Set `FLIGHT_HOST`, `FLIGHT_PORT`, `FLIGHT_TLS`, and `FLIGHT_BEARER_TOKEN`
- * to configure the connection.
+ * Set `FLIGHT_HOST`, `FLIGHT_PORT` and `FLIGHT_TLS` to configure the connection, and
+ * `FLIGHT_BEARER_TOKEN`, or `FLIGHT_USERNAME` and `FLIGHT_PASSWORD`, to sign in. The
+ * defaults fit a sagitta server with its test fixtures.
  *
  * @example
  * ```bash
@@ -30,16 +31,20 @@ const host = process.env.FLIGHT_HOST ?? "localhost"
 const port = parseInt(process.env.FLIGHT_PORT ?? "50051", 10)
 const tls = process.env.FLIGHT_TLS === "true"
 const bearerToken = process.env.FLIGHT_BEARER_TOKEN
+const username = process.env.FLIGHT_USERNAME ?? "admin"
+const password = process.env.FLIGHT_PASSWORD ?? "admin123"
 
 const url = `${tls ? "https" : "http"}://${host}:${String(port)}`
 
 const client = createFlightClient({
   url,
-  // Bearer token authentication
-  auth: bearerToken !== undefined ? { type: "bearer", token: bearerToken } : undefined
+  auth:
+    bearerToken !== undefined
+      ? { type: "bearer", token: bearerToken }
+      : { type: "basic", credentials: { username, password } }
 })
 
-console.log(`Connected to: ${url}`)
+console.log(`Server: ${url}`)
 
 // List all available flights on the server.
 async function listFlights(): Promise<void> {
@@ -65,7 +70,7 @@ async function getFlightInfo(): Promise<void> {
     // Use a path descriptor to identify the flight
     const info = await client.getFlightInfo({
       type: "path",
-      path: ["example", "dataset"]
+      path: ["test", "integers"]
     })
 
     console.log(`Total records: ${String(info.totalRecords)}`)
@@ -88,7 +93,7 @@ async function fetchData(): Promise<void> {
     // First, get flight info to obtain a ticket
     const info = await client.getFlightInfo({
       type: "path",
-      path: ["example", "dataset"]
+      path: ["test", "integers"]
     })
 
     if (info.endpoint.length === 0 || info.endpoint[0].ticket === undefined) {
@@ -108,7 +113,7 @@ async function fetchData(): Promise<void> {
       const row: Record<string, unknown> = {}
       for (const field of table.schema.fields) {
         const colIndex = table.schema.fields.indexOf(field)
-        row[field.name] = table.getChildAt(colIndex)?.get(i)
+        row[field.name] = String(table.getChildAt(colIndex)?.get(i))
       }
       console.log(`Row ${String(i)}: ${JSON.stringify(row)}`)
     }
@@ -158,8 +163,9 @@ async function listActions(): Promise<void> {
   }
 }
 
-// Handle flight errors with type narrowing.
+// Report a flight error by its type, and fail the run without stopping it.
 function handleError(error: unknown): void {
+  process.exitCode = 1
   if (FlightConnectionError.isError(error)) {
     console.error(`connection error: ${error.message}`)
   } else if (FlightError.isError(error)) {
@@ -172,6 +178,10 @@ function handleError(error: unknown): void {
 async function main(): Promise<void> {
   console.log("=== Flight Client ===\n")
   try {
+    // A bearer token goes with every call. A username and password are exchanged for one first
+    if (bearerToken === undefined) {
+      await client.authenticate()
+    }
     await listFlights()
     await listActions()
     await getFlightInfo()
@@ -180,7 +190,12 @@ async function main(): Promise<void> {
   } finally {
     client.close()
   }
-  console.log("\nDone.")
+  if (process.exitCode === undefined) {
+    console.log("\nDone.")
+  }
 }
 
-main().catch(console.error)
+main().catch((error: unknown) => {
+  console.error(error)
+  process.exit(1)
+})

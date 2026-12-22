@@ -1,6 +1,6 @@
 {
   "name": "@qualithm/arrow-flight-client",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "Server-side Arrow Flight and Flight SQL client for JavaScript and TypeScript.",
   "private": false,
   "type": "module",
@@ -57,7 +57,7 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.12"
   },
   "scripts": {
     "analyze:bundle": "bun run scripts/analyze-bundle.ts",
