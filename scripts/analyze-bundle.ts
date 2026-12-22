@@ -1,146 +1,166 @@
 #!/usr/bin/env bun
 /**
- * Bundle size analysis script.
+ * Bundle size check.
  *
- * Analyzes the library's bundle size impact and tree-shaking effectiveness.
+ * Bundles what an application importing part of the built package ships, with
+ * every dependency, and reports its minified and gzipped size and the bytes each
+ * package adds. Fails when a bundle is over its budget in `bundle-budget.json`,
+ * or holds a module its import should leave out.
  *
- * Run with: bun run scripts/analyze-bundle.ts
+ * Run after `bun run build` with: bun run scripts/analyze-bundle.ts
+ * Pass `--update` to write the current sizes as the new budget.
  */
 
-import { readdirSync, readFileSync, statSync } from "node:fs"
+import { existsSync } from "node:fs"
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { gzipSync } from "node:zlib"
 
-// ── Size Utilities ────────────────────────────────────────────────────
+const root = join(import.meta.dir, "..")
+const budgetPath = join(root, "bundle-budget.json")
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) {
-    return `${String(bytes)} B`
+/** How far over its budget a bundle may grow, so a dependency's patch release passes. */
+const TOLERANCE = 0.02
+
+type Scenario = {
+  /** The built module an application imports from. */
+  from: string
+  /** What it imports. */
+  imports: string
+  /** Bundle inputs that show tree-shaking broke. */
+  forbidden: RegExp[]
+}
+
+const SCENARIOS: Record<string, Scenario> = {
+  everything: { from: "dist/index.js", imports: "*", forbidden: [] },
+  "FlightClient only": {
+    from: "dist/index.js",
+    imports: "{ FlightClient }",
+    forbidden: [/FlightSql_pb/, /node_modules\/apache-arrow\//]
+  },
+  "IPC only": {
+    from: "dist/index.js",
+    imports: "{ decodeFlightDataStream, encodeRecordBatchesToFlightData }",
+    forbidden: [/node_modules\/@connectrpc\/connect-node\//]
+  },
+  testing: { from: "dist/testing/index.js", imports: "*", forbidden: [] }
+}
+
+type Size = { minified: number; gzip: number }
+type Bundle = Size & {
+  /** Minified bytes by package, or by file for this package's own. */
+  parts: [name: string, bytes: number][]
+  /** Inputs that match the scenario's `forbidden`. */
+  leaked: string[]
+}
+
+/** The package an input belongs to, or its path under `dist` for this package's own. */
+function owner(input: string): string {
+  const inPackage = /.*node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(input)?.[1]
+  return inPackage ?? input.replace(/^.*\bdist\//, "dist/")
+}
+
+async function bundle({ from, imports, forbidden }: Scenario, dir: string): Promise<Bundle> {
+  const target = join(root, from)
+  if (!existsSync(target)) {
+    throw new Error(`${from} does not exist. Run \`bun run build\` first`)
   }
-  if (bytes < 1024 * 1024) {
-    return `${(bytes / 1024).toFixed(1)} KB`
+  const entry = join(dir, "entry.js")
+  await writeFile(entry, `export ${imports} from ${JSON.stringify(target)}\n`)
+
+  const { outputs, metafile } = await Bun.build({
+    entrypoints: [entry],
+    metafile: true,
+    minify: true,
+    target: "node"
+  })
+  const output = Object.values(metafile?.outputs ?? {}).at(0)
+  if (outputs.length !== 1 || output === undefined) {
+    throw new Error(`expected one bundle with a metafile, got ${String(outputs.length)}`)
   }
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
-}
 
-function getFileSize(path: string): number {
-  return statSync(path).size
-}
-
-function getGzipSize(path: string): number {
-  const content = readFileSync(path)
-  return gzipSync(content, { level: 9 }).length
-}
-
-function walkDir(dir: string, ext: string): string[] {
-  const files: string[] = []
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const path = join(dir, entry.name)
-    if (entry.isDirectory()) {
-      files.push(...walkDir(path, ext))
-    } else if (entry.name.endsWith(ext)) {
-      files.push(path)
+  const parts = new Map<string, number>()
+  const leaked: string[] = []
+  for (const [input, { bytesInOutput }] of Object.entries(output.inputs)) {
+    if (bytesInOutput === 0 || input.endsWith("entry.js")) {
+      continue
+    }
+    parts.set(owner(input), (parts.get(owner(input)) ?? 0) + bytesInOutput)
+    if (forbidden.some((pattern) => pattern.test(input))) {
+      leaked.push(input)
     }
   }
-  return files
-}
-
-// ── Analysis ──────────────────────────────────────────────────────────
-
-console.log("Bundle Size Analysis")
-console.log("====================\n")
-
-const distDir = "dist"
-const jsFiles = walkDir(distDir, ".js")
-const dtsFiles = walkDir(distDir, ".d.ts")
-
-// Calculate totals
-let totalRaw = 0
-let totalGzip = 0
-
-const fileSizes: { path: string; raw: number; gzip: number }[] = []
-
-for (const file of jsFiles) {
-  const raw = getFileSize(file)
-  const gzip = getGzipSize(file)
-  totalRaw += raw
-  totalGzip += gzip
-  fileSizes.push({ path: file.replace(`${distDir}/`, ""), raw, gzip })
-}
-
-// Sort by raw size descending
-fileSizes.sort((a, b) => b.raw - a.raw)
-
-console.log("JavaScript Files (sorted by size):")
-console.log("-".repeat(60))
-console.log("File".padEnd(40) + "Raw".padStart(10) + "Gzip".padStart(10))
-console.log("-".repeat(60))
-
-for (const { path, raw, gzip } of fileSizes) {
-  console.log(path.padEnd(40) + formatBytes(raw).padStart(10) + formatBytes(gzip).padStart(10))
-}
-
-console.log("-".repeat(60))
-console.log(
-  "Total".padEnd(40) + formatBytes(totalRaw).padStart(10) + formatBytes(totalGzip).padStart(10)
-)
-console.log()
-
-// Type definitions
-let totalDts = 0
-for (const file of dtsFiles) {
-  totalDts += getFileSize(file)
-}
-
-console.log("Type Definitions:")
-console.log(`  Files: ${String(dtsFiles.length)}`)
-console.log(`  Total: ${formatBytes(totalDts)}`)
-console.log()
-
-// Tree-shaking scenarios
-console.log("Tree-Shaking Impact (estimated):")
-console.log("-".repeat(60))
-
-const scenarios = [
-  {
-    name: "FlightClient only (no SQL)",
-    includes: [
-      "client/flight-client.js",
-      "client/create-flight-client.js",
-      "client/errors.js",
-      "client/ipc.js",
-      "client/types.js",
-      "gen/arrow/flight/Flight_pb.js",
-      "index.js"
-    ]
-  },
-  {
-    name: "FlightSqlClient (full)",
-    includes: jsFiles.map((f) => f.replace(`${distDir}/`, ""))
-  },
-  {
-    name: "IPC utilities only",
-    includes: ["client/ipc.js", "client/types.js", "index.js"]
+  const code = new Uint8Array(await outputs[0].arrayBuffer())
+  return {
+    minified: code.length,
+    gzip: gzipSync(code, { level: 9 }).length,
+    parts: [...parts].sort(([, a], [, b]) => b - a),
+    leaked
   }
-]
+}
 
-for (const scenario of scenarios) {
-  let raw = 0
-  let gzip = 0
-  for (const file of scenario.includes) {
-    const fullPath = join(distDir, file)
-    try {
-      raw += getFileSize(fullPath)
-      gzip += getGzipSize(fullPath)
-    } catch {
-      // File doesn't exist in this scenario
+const kilobytes = (bytes: number): string => `${(bytes / 1024).toFixed(1)} KB`
+
+function report(name: string, { minified, gzip, parts }: Bundle): void {
+  console.log(`${name}: ${kilobytes(minified)} minified, ${kilobytes(gzip)} gzip`)
+  for (const [part, bytes] of parts.slice(0, 8)) {
+    console.log(`  ${part.padEnd(36)}${kilobytes(bytes).padStart(10)}`)
+  }
+  console.log()
+}
+
+/** Why a bundle fails: what it should not hold, and each size over budget. */
+function problems(name: string, bundle: Bundle, budget: Partial<Record<string, Size>>): string[] {
+  const found = bundle.leaked.map((input) => `${name}: holds ${owner(input)} (${input})`)
+  const limit = budget[name]
+  if (limit === undefined) {
+    return [...found, `${name}: has no budget in bundle-budget.json`]
+  }
+  for (const measure of ["minified", "gzip"] as const) {
+    if (bundle[measure] > limit[measure] * (1 + TOLERANCE)) {
+      found.push(
+        `${name}: ${String(bundle[measure])} bytes ${measure}, over its budget of ${String(limit[measure])}`
+      )
     }
   }
-  console.log(
-    `${`${scenario.name}:`.padEnd(35) + formatBytes(raw).padStart(12)} (${formatBytes(gzip)} gzip)`
-  )
+  return found
 }
 
-console.log()
-console.log("Note: Actual bundle size depends on bundler and tree-shaking effectiveness.")
-console.log("The library uses named exports throughout to maximize tree-shaking potential.")
+async function main(): Promise<void> {
+  const update = process.argv.includes("--update")
+  const budget = update
+    ? {}
+    : (JSON.parse(await readFile(budgetPath, "utf8")) as Partial<Record<string, Size>>)
+
+  // Inside the repo, so the entry resolves the same dependencies the build does
+  const parent = join(root, "node_modules", ".tmp")
+  await mkdir(parent, { recursive: true })
+  const dir = await mkdtemp(join(parent, "bundle-"))
+  const sizes: Record<string, Size> = {}
+  const failures: string[] = []
+  try {
+    for (const [name, scenario] of Object.entries(SCENARIOS)) {
+      const result = await bundle(scenario, dir)
+      report(name, result)
+      sizes[name] = { minified: result.minified, gzip: result.gzip }
+      failures.push(...problems(name, result, update ? sizes : budget))
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+
+  if (failures.length > 0) {
+    console.error(`Bundle check failed:\n  ${failures.join("\n  ")}`)
+    process.exitCode = 1
+    return
+  }
+  if (update) {
+    await writeFile(budgetPath, `${JSON.stringify(sizes, null, 2)}\n`)
+    console.log("Wrote bundle-budget.json")
+  }
+}
+
+main().catch((error: unknown) => {
+  console.error("Bundle check failed:", error instanceof Error ? error.message : error)
+  process.exitCode = 1
+})

@@ -1,5 +1,5 @@
 /**
- * Unified Arrow Flight and Flight SQL client for JavaScript and TypeScript runtimes.
+ * Server-side Arrow Flight and Flight SQL client for JavaScript and TypeScript.
  *
  * @packageDocumentation
  */

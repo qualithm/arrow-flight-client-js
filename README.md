@@ -4,8 +4,8 @@
 [![codecov](https://codecov.io/gh/qualithm/arrow-flight-client-js/graph/badge.svg)](https://codecov.io/gh/qualithm/arrow-flight-client-js)
 [![npm](https://img.shields.io/npm/v/@qualithm/arrow-flight-client)](https://www.npmjs.com/package/@qualithm/arrow-flight-client)
 
-Unified Arrow Flight and Flight SQL client for JavaScript and TypeScript runtimes. Provides complete
-gRPC client support for Apache Arrow Flight and Flight SQL protocols.
+Server-side Arrow Flight and Flight SQL client for JavaScript and TypeScript. Speaks gRPC over
+HTTP/2 to any Apache Arrow Flight or Flight SQL server.
 
 ## Features
 
@@ -13,7 +13,8 @@ gRPC client support for Apache Arrow Flight and Flight SQL protocols.
 - **Flight SQL** — SQL queries, prepared statements, transactions, and database metadata
 - **Authentication** — Bearer tokens, mTLS, Flight Handshake (BasicAuth), and rotating credentials
 - **Arrow IPC** — Encode/decode Apache Arrow data for streaming transfers
-- **Multi-runtime** — Works with Bun, Node.js 22+, and Deno
+- **Server runtimes** — Node.js 22+, Bun and Deno. It needs `node:http2`, so importing it in a
+  browser or a Worker throws a `FlightError` that says so
 
 ## Installation
 
@@ -537,6 +538,14 @@ bun run typecheck
 ```bash
 bun run bench      # Server benchmarks (requires Flight server)
 bun run bench:ipc  # Arrow IPC benchmarks
+```
+
+### Bundle size
+
+```bash
+bun run build
+bun run analyze:bundle           # Fails when a bundle is over bundle-budget.json
+bun run analyze:bundle --update  # Accepts the current sizes as the budget
 ```
 
 ## License
