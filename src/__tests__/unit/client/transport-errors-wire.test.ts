@@ -117,7 +117,9 @@ describe("FlightClient on a connection the server closes with GOAWAY", () => {
     )
     client.close()
     expectConnectionError(error, goAwayUrl)
-    expect((error as Error).message).toContain("Session closed with error code 11")
+    expect((error as Error).message).toMatch(
+      /closed with error code (11|NGHTTP2_ENHANCE_YOUR_CALM)/
+    )
   })
 
   it("rejects an update with FlightConnectionError", async () => {
