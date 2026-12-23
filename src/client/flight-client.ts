@@ -163,12 +163,17 @@ function isDroppedConnection({ code, cause }: ConnectError): boolean {
 /**
  * Whether the server closed the connection under the call with an error, as
  * GOAWAY does when it finds a client abusive. The call got no answer, so this
- * is a lost connection, though Connect reports it as an internal error.
+ * is a lost connection, though Connect reports it as an internal error. Bun 1.3
+ * fails the call's stream with the GOAWAY's code instead of the session.
  */
 function isClosedSession({ code, cause }: ConnectError): boolean {
   return (
     code === Code.Internal &&
-    causeChain(cause).some((error) => error.code === "ERR_HTTP2_SESSION_ERROR")
+    causeChain(cause).some(
+      (error) =>
+        error.code === "ERR_HTTP2_SESSION_ERROR" ||
+        error.message.includes("error code NGHTTP2_ENHANCE_YOUR_CALM")
+    )
   )
 }
 
