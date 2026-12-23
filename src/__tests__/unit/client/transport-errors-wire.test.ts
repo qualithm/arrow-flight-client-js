@@ -62,46 +62,59 @@ describe("FlightClient against a closed port", () => {
   })
 })
 
-/** One HTTP/2 frame on the connection's own stream. */
-function frame(type: number, payload: Buffer): Buffer {
+const FRAMES = { headers: 1, resetStream: 3, settings: 4, goAway: 7 }
+const ENHANCE_YOUR_CALM = 11
+
+/** One HTTP/2 frame, on the connection's own stream unless another is given. */
+function frame(type: number, payload: Buffer, streamId = 0): Buffer {
   const header = Buffer.alloc(9)
   header.writeUIntBE(payload.length, 0, 3)
   header.writeUInt8(type, 3)
+  header.writeUInt32BE(streamId, 5)
   return Buffer.concat([header, payload])
 }
 
-/** Answers the first call on a connection with GOAWAY, as a server does to a client it finds abusive. */
-function goAwayOnFirstCall(socket: Socket): void {
-  const prefaceBytes = 24
-  const frames = { headers: 1, settings: 4, goAway: 7 }
-  const enhanceYourCalm = 11
-  let received = Buffer.alloc(0)
-  let offset = prefaceBytes
-  socket.on("error", () => undefined)
-  socket.write(frame(frames.settings, Buffer.alloc(0)))
-  socket.on("data", (chunk: Buffer) => {
-    received = Buffer.concat([received, chunk])
-    while (received.length >= offset + 9) {
-      const type = received.readUInt8(offset + 3)
-      const streamId = received.readUInt32BE(offset + 5)
-      if (type === frames.headers) {
-        const payload = Buffer.alloc(8)
-        payload.writeUInt32BE(streamId, 0)
-        payload.writeUInt32BE(enhanceYourCalm, 4)
-        socket.end(frame(frames.goAway, payload))
-        return
+/** Hands each call's stream on a connection to `answer`, as soon as its headers arrive. */
+function onCall(answer: (socket: Socket, streamId: number) => void): (socket: Socket) => void {
+  return (socket) => {
+    const prefaceBytes = 24
+    let received = Buffer.alloc(0)
+    let offset = prefaceBytes
+    socket.on("error", () => undefined)
+    socket.write(frame(FRAMES.settings, Buffer.alloc(0)))
+    socket.on("data", (chunk: Buffer) => {
+      received = Buffer.concat([received, chunk])
+      while (received.length >= offset + 9) {
+        if (received.readUInt8(offset + 3) === FRAMES.headers) {
+          answer(socket, received.readUInt32BE(offset + 5))
+        }
+        offset += 9 + received.readUIntBE(offset, 3)
       }
-      offset += 9 + received.readUIntBE(offset, 3)
-    }
-  })
+    })
+  }
 }
+
+/** Answers a call with GOAWAY, as a server does to a client it finds abusive. */
+const goAway = onCall((socket, streamId) => {
+  const payload = Buffer.alloc(8)
+  payload.writeUInt32BE(streamId, 0)
+  payload.writeUInt32BE(ENHANCE_YOUR_CALM, 4)
+  socket.end(frame(FRAMES.goAway, payload))
+})
+
+/** Ends a call's stream with GOAWAY's code, the error Bun 1.3 gives for the GOAWAY itself. */
+const calmStream = onCall((socket, streamId) => {
+  const payload = Buffer.alloc(4)
+  payload.writeUInt32BE(ENHANCE_YOUR_CALM, 0)
+  socket.write(frame(FRAMES.resetStream, payload, streamId))
+})
 
 describe("FlightClient on a connection the server closes with GOAWAY", () => {
   let server: Server
   let goAwayUrl: string
 
   beforeAll(async () => {
-    server = createServer(goAwayOnFirstCall)
+    server = createServer(goAway)
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
     goAwayUrl = `http://127.0.0.1:${String((server.address() as AddressInfo).port)}`
   })
@@ -127,5 +140,21 @@ describe("FlightClient on a connection the server closes with GOAWAY", () => {
     const error = await rejection(async () => client.executeUpdate("DELETE FROM t"))
     client.close()
     expectConnectionError(error, goAwayUrl)
+  })
+})
+
+describe("FlightClient on a stream the server ends with ENHANCE_YOUR_CALM", () => {
+  it("rejects the call with FlightConnectionError", async () => {
+    const server = createServer(calmStream)
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+    const calmUrl = `http://127.0.0.1:${String((server.address() as AddressInfo).port)}`
+    const client = new FlightClient({ url: calmUrl })
+    const error = await rejection(async () =>
+      client.getFlightInfo({ type: "path", path: ["test"] })
+    )
+    client.close()
+    server.close()
+    expectConnectionError(error, calmUrl)
+    expect((error as Error).message).toContain("NGHTTP2_ENHANCE_YOUR_CALM")
   })
 })
