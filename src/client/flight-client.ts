@@ -160,6 +160,18 @@ function isDroppedConnection({ code, cause }: ConnectError): boolean {
   )
 }
 
+/**
+ * Whether the server closed the connection under the call with an error, as
+ * GOAWAY does when it finds a client abusive. The call got no answer, so this
+ * is a lost connection, though Connect reports it as an internal error.
+ */
+function isClosedSession({ code, cause }: ConnectError): boolean {
+  return (
+    code === Code.Internal &&
+    causeChain(cause).some((error) => error.code === "ERR_HTTP2_SESSION_ERROR")
+  )
+}
+
 /** Runs a unary call, sending it once more if the server refuses its stream. */
 async function resendRefused<T>(call: () => Promise<T>): Promise<T> {
   try {
@@ -1153,7 +1165,8 @@ export class FlightClient implements AsyncDisposable {
       code === Code.Unavailable ||
       (code === Code.Aborted && isConnectionLoss(error)) ||
       isRefusedStream(error) ||
-      isDroppedConnection(error)
+      isDroppedConnection(error) ||
+      isClosedSession(error)
     ) {
       return new FlightConnectionError(message, this.#options.url, error)
     }
