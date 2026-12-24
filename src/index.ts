@@ -93,3 +93,5 @@ export type {
   SchemaResult,
   Ticket
 } from "./gen/arrow/flight/Flight_pb.js"
+
+// Throwaway: proves CI skips on a draft (qualithm/pm#7954).
