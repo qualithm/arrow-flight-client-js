@@ -11,8 +11,13 @@ export default defineConfig({
       provider: "istanbul",
       include: ["src/**/*.ts"],
       exclude: ["src/__tests__/**", "src/index.ts", "src/gen/**"],
-      // CI's coverage gate holds the one threshold (see .claude/rules/checks.md).
-      reporter: ["text", "lcov", "html"]
+      reporter: ["text", "lcov", "html"],
+      thresholds: {
+        statements: 85,
+        branches: 80,
+        functions: 85,
+        lines: 85
+      }
     }
   }
 })
