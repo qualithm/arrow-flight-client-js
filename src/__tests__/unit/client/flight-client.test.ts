@@ -84,6 +84,41 @@ beforeEach(() => {
 })
 
 describe("FlightClient", () => {
+  describe("a malformed header", () => {
+    const url = "https://flight.example.com:8815"
+
+    it.each([
+      ["a bearer token", { auth: { type: "bearer", token: "sec_ret\nx" } as const }],
+      ["a token no header can hold", { auth: { type: "bearer", token: "sec_ret\u20ac" } as const }],
+      [
+        "a line break before a non-breaking space",
+        { auth: { type: "bearer", token: "sec_ret\n\u00a0" } as const }
+      ],
+      ["an Authorization header", { headers: { Authorization: "Bearer sec_ret\0x" } }]
+    ])("refuses %s before calling the server, without quoting it", async (_, options) => {
+      const client = new FlightClient({ url, ...options })
+      const error: unknown = await client.getFlightInfo({ type: "path", path: ["a"] }).then(
+        () => undefined,
+        (reason: unknown) => reason
+      )
+      expect(error).toBeInstanceOf(FlightError)
+      expect(error).toMatchObject({
+        message: "Authorization header malformed: copy its value again",
+        cause: undefined
+      })
+      expect(mockGetFlightInfo).not.toHaveBeenCalled()
+    })
+
+    it("sends a token that only ends in a line break", async () => {
+      mockListActions.mockReturnValue([])
+      const client = new FlightClient({ url, auth: { type: "bearer", token: "token\n" } })
+      for await (const action of client.listActions()) {
+        expect(action).toBeUndefined()
+      }
+      expect(mockListActions).toHaveBeenCalledTimes(1)
+    })
+  })
+
   describe("constructor", () => {
     it("creates client with minimal options", () => {
       const client = new FlightClient({ url: "https://flight.example.com:8815" })
