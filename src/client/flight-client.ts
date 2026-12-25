@@ -253,6 +253,23 @@ function bearerHeader(token: string | undefined): string | undefined {
   return token === undefined ? undefined : `Bearer ${token}`
 }
 
+/**
+ * Headers a request can carry. Checked first, since Node's own error for a value it refuses quotes
+ * the value, token and all.
+ *
+ * @throws {FlightError} naming the header, not its value
+ */
+function sendable(headers: Record<string, string>): Record<string, string> {
+  for (const [name, value] of Object.entries<unknown>(headers)) {
+    // `Headers` drops these around a value, and no other space, so a line break before one stays.
+    const sent = String(value).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "")
+    if (/[\0\r\n\u0100-\uffff]/.test(sent)) {
+      throw new FlightError(`${name} header malformed: copy its value again`)
+    }
+  }
+  return headers
+}
+
 /** The bearer token a server sent in its response headers, if it sent one. */
 function responseToken(headers: Headers): string | undefined {
   return /^Bearer +(\S+)$/i.exec(headers.get("authorization") ?? "")?.[1]
@@ -997,12 +1014,12 @@ export class FlightClient implements AsyncDisposable {
   #headersWithAuthorization(authorization: string | undefined): Record<string, string> {
     const headers: Record<string, string> = { ...this.#options.headers }
     if (authorization === undefined) {
-      return headers
+      return sendable(headers)
     }
 
     // Header names are case-insensitive; a second key of another case would be joined into one value
     const rest = Object.entries(headers).filter(([name]) => name.toLowerCase() !== "authorization")
-    return { ...Object.fromEntries(rest), Authorization: authorization }
+    return sendable({ ...Object.fromEntries(rest), Authorization: authorization })
   }
 
   /** The credentials in force: provider-resolved if available, else static config. */
