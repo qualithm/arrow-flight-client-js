@@ -248,6 +248,19 @@ function bearerToken(auth: AuthOptions | undefined): string | undefined {
   return auth?.type === "bearer" && auth.token !== "" ? auth.token : undefined
 }
 
+/**
+ * One set of headers over another. Header names are case-insensitive, and a second key of another
+ * case would be joined into one value, so a replaced header leaves no other.
+ */
+function replaceHeaders(
+  headers: Record<string, string>,
+  over: Record<string, string>
+): Record<string, string> {
+  const names = new Set(Object.keys(over).map((name) => name.toLowerCase()))
+  const kept = Object.entries(headers).filter(([name]) => !names.has(name.toLowerCase()))
+  return { ...Object.fromEntries(kept), ...over }
+}
+
 /** The authorization header value for a bearer token. */
 function bearerHeader(token: string | undefined): string | undefined {
   return token === undefined ? undefined : `Bearer ${token}`
@@ -1010,16 +1023,15 @@ export class FlightClient implements AsyncDisposable {
     }
   }
 
-  /** The configured headers, with `authorization` in place of any they hold. */
+  /** The configured headers and this call's own, with `authorization` in place of any they hold. */
   #headersWithAuthorization(authorization: string | undefined): Record<string, string> {
-    const headers: Record<string, string> = { ...this.#options.headers }
-    if (authorization === undefined) {
-      return sendable(headers)
-    }
-
-    // Header names are case-insensitive; a second key of another case would be joined into one value
-    const rest = Object.entries(headers).filter(([name]) => name.toLowerCase() !== "authorization")
-    return sendable({ ...Object.fromEntries(rest), Authorization: authorization })
+    const { headers = {}, callHeaders } = this.#options
+    const merged = replaceHeaders(headers, callHeaders?.() ?? {})
+    return sendable(
+      authorization === undefined
+        ? merged
+        : replaceHeaders(merged, { Authorization: authorization })
+    )
   }
 
   /** The credentials in force: provider-resolved if available, else static config. */
