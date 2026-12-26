@@ -262,6 +262,19 @@ of hanging it.
 | `pingTimeoutMs`           | `15000`           | Wait for a ping answer before closing             |
 | `idleConnectionTimeoutMs` | `900000` (15 min) | Time an unused connection stays open              |
 
+### Headers per Call
+
+`headers` are fixed when the client is created. For a header that differs from call to call, such as
+a trace context, pass `callHeaders`, which the client reads as it sends each call. A streaming call
+is sent when you start to iterate it:
+
+```typescript
+const client = createFlightSqlClient({
+  url: "https://flight.example.com:8815",
+  callHeaders: () => ({ traceparent: currentTraceparent() })
+})
+```
+
 ### Closing the Client
 
 `close()` is teardown for the whole client. It cancels every call in flight, so pending calls and

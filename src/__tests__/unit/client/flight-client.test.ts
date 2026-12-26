@@ -1284,6 +1284,57 @@ describe("FlightClient", () => {
       )
     })
 
+    it("reads callHeaders for each call, over the headers of the same name", async () => {
+      let traceparent = "00-one"
+      const client = new FlightClient({
+        url: "https://flight.example.com:8815",
+        headers: { Traceparent: "00-fixed", "X-Custom": "value" },
+        callHeaders: () => ({ traceparent })
+      })
+      mockGetFlightInfo.mockResolvedValue({ endpoint: [] })
+      mockDoGet.mockImplementation(() => asyncIterable([]))
+
+      await client.getFlightInfo({ type: "path", path: ["a"] })
+      traceparent = "00-two"
+      for await (const _ of client.doGet({ ticket: new Uint8Array() })) {
+        // No messages
+      }
+
+      const sent = [mockGetFlightInfo, mockDoGet].map(
+        (mock) => (mock.mock.calls[0]?.[1] as { headers: Record<string, string> }).headers
+      )
+      expect(sent).toEqual([
+        { "X-Custom": "value", traceparent: "00-one" },
+        { "X-Custom": "value", traceparent: "00-two" }
+      ])
+    })
+
+    it("sends its own token over an authorization header from callHeaders", async () => {
+      const client = new FlightClient({
+        url: "https://flight.example.com:8815",
+        auth: { type: "bearer", token: "real" },
+        callHeaders: () => ({ authorization: "Bearer other" })
+      })
+      mockGetFlightInfo.mockResolvedValue({ endpoint: [] })
+
+      await client.getFlightInfo({ type: "path", path: ["a"] })
+
+      expect(
+        (mockGetFlightInfo.mock.calls[0]?.[1] as { headers: Record<string, string> }).headers
+      ).toEqual({ Authorization: "Bearer real" })
+    })
+
+    it("refuses a malformed header from callHeaders without quoting it", async () => {
+      const client = new FlightClient({
+        url: "https://flight.example.com:8815",
+        callHeaders: () => ({ "X-Token": "sec_ret\nx" })
+      })
+      await expect(client.getFlightInfo({ type: "path", path: ["a"] })).rejects.toThrow(
+        "X-Token header malformed: copy its value again"
+      )
+      expect(mockGetFlightInfo).not.toHaveBeenCalled()
+    })
+
     it("preserves custom headers alongside auth", async () => {
       mockGetFlightInfo.mockResolvedValue({ flightDescriptor: {} })
 

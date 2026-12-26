@@ -110,6 +110,18 @@ export type FlightClientOptions = {
   headers?: Record<string, string>
 
   /**
+   * Returns headers for one call, such as the `traceparent` of the request
+   * being served. Called as each call is sent, handshakes included, and again
+   * when one is retried. A streaming call is sent when its iteration starts, so
+   * that is where a value held in an `AsyncLocalStorage` is read. They replace
+   * any in `headers` of the same name, whatever its case; a bearer or session
+   * token the client sends still replaces an `authorization` header here. Like
+   * `headers`, they also go to every server `fetchEndpoint` reads from.
+   * @example () => ({ traceparent: currentTraceparent() })
+   */
+  callHeaders?: () => Record<string, string>
+
+  /**
    * Deadline in milliseconds for each unary call (`getFlightInfo`,
    * `pollFlightInfo`, `getSchema`) and for `handshake`. A call that runs past
    * it rejects with a `FlightTimeoutError`. `0` turns the deadline off.
@@ -253,6 +265,7 @@ export type ResolvedFlightClientOptions = Required<
   Pick<
     FlightClientOptions,
     | "headers"
+    | "callHeaders"
     | "auth"
     | "authProvider"
     | "tls"
@@ -294,6 +307,7 @@ export function resolveOptions(options: FlightClientOptions): ResolvedFlightClie
   return {
     url: options.url,
     headers: options.headers ? { ...options.headers } : undefined,
+    callHeaders: options.callHeaders,
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     pingIntervalMs: options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS,
     pingTimeoutMs: options.pingTimeoutMs ?? DEFAULT_PING_TIMEOUT_MS,
