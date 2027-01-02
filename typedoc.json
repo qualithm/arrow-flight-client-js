@@ -9,7 +9,7 @@
   "excludeInternal": true,
   "includeVersion": true,
   "navigationLinks": {
-    "GitHub": "https://github.com/qualithm/arrow-flight-client-js"
+    "GitHub": "https://github.com/qualithm/flight-client-js"
   },
   "exclude": ["**/gen/**"],
   "blockTags": [

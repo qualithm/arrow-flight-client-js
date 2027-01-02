@@ -722,7 +722,7 @@ export class FlightClient implements AsyncDisposable {
    *
    * @example
    * ```ts
-   * import { decodeFlightDataStream } from "@qualithm/arrow-flight-client"
+   * import { decodeFlightDataStream } from "@qualithm/flight-client"
    *
    * const stream = client.doGet(ticket)
    * for await (const batch of decodeFlightDataStream(stream)) {
@@ -900,7 +900,7 @@ export class FlightClient implements AsyncDisposable {
    *
    * @example
    * ```ts
-   * import { encodeTableToFlightData, withDescriptor } from "@qualithm/arrow-flight-client"
+   * import { encodeTableToFlightData, withDescriptor } from "@qualithm/flight-client"
    *
    * const upload = withDescriptor(encodeTableToFlightData(table), {
    *   type: "path",

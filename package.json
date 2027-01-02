@@ -1,6 +1,6 @@
 {
-  "name": "@qualithm/arrow-flight-client",
-  "version": "0.14.0",
+  "name": "@qualithm/flight-client",
+  "version": "0.15.0",
   "description": "Server-side Arrow Flight and Flight SQL client for JavaScript and TypeScript.",
   "private": false,
   "type": "module",
@@ -20,11 +20,11 @@
   "author": "Qualithm",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/qualithm/arrow-flight-client-js.git"
+    "url": "git+https://github.com/qualithm/flight-client-js.git"
   },
-  "homepage": "https://github.com/qualithm/arrow-flight-client-js#readme",
+  "homepage": "https://github.com/qualithm/flight-client-js#readme",
   "bugs": {
-    "url": "https://github.com/qualithm/arrow-flight-client-js/issues"
+    "url": "https://github.com/qualithm/flight-client-js/issues"
   },
   "main": "./dist/index.js",
   "module": "./dist/index.js",

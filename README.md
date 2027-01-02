@@ -1,8 +1,8 @@
-# Arrow Flight Client
+# Flight Client
 
-[![CI](https://github.com/qualithm/arrow-flight-client-js/actions/workflows/ci.yaml/badge.svg)](https://github.com/qualithm/arrow-flight-client-js/actions/workflows/ci.yaml)
-[![codecov](https://codecov.io/gh/qualithm/arrow-flight-client-js/graph/badge.svg)](https://codecov.io/gh/qualithm/arrow-flight-client-js)
-[![npm](https://img.shields.io/npm/v/@qualithm/arrow-flight-client)](https://www.npmjs.com/package/@qualithm/arrow-flight-client)
+[![CI](https://github.com/qualithm/flight-client-js/actions/workflows/ci.yaml/badge.svg)](https://github.com/qualithm/flight-client-js/actions/workflows/ci.yaml)
+[![codecov](https://codecov.io/gh/qualithm/flight-client-js/graph/badge.svg)](https://codecov.io/gh/qualithm/flight-client-js)
+[![npm](https://img.shields.io/npm/v/@qualithm/flight-client)](https://www.npmjs.com/package/@qualithm/flight-client)
 
 Server-side Arrow Flight and Flight SQL client for JavaScript and TypeScript. Speaks gRPC over
 HTTP/2 to any Apache Arrow Flight or Flight SQL server.
@@ -19,15 +19,15 @@ HTTP/2 to any Apache Arrow Flight or Flight SQL server.
 ## Installation
 
 ```bash
-bun add @qualithm/arrow-flight-client
+bun add @qualithm/flight-client
 # or
-npm install @qualithm/arrow-flight-client
+npm install @qualithm/flight-client
 ```
 
 ## Quick Start
 
 ```ts
-import { createFlightClient, decodeFlightDataToTable } from "@qualithm/arrow-flight-client"
+import { createFlightClient, decodeFlightDataToTable } from "@qualithm/flight-client"
 
 const client = createFlightClient({
   url: "http://localhost:50051",
@@ -55,7 +55,7 @@ client.close()
 ### FlightSqlClient (SQL Operations)
 
 ```ts
-import { createFlightSqlClient } from "@qualithm/arrow-flight-client"
+import { createFlightSqlClient } from "@qualithm/flight-client"
 import { tableFromArrays } from "apache-arrow"
 
 const client = createFlightSqlClient({
@@ -320,7 +320,7 @@ import {
   encodeTableToFlightData,
   decodeFlightDataToTable,
   decodeFlightDataStream
-} from "@qualithm/arrow-flight-client"
+} from "@qualithm/flight-client"
 import { tableFromArrays } from "apache-arrow"
 
 // Create Arrow data
@@ -345,7 +345,7 @@ for await (const batch of decodeFlightDataStream(encodeTableToFlightData(table))
 the `table_schema` column of `getTables({ includeSchema: true })`:
 
 ```ts
-import { decodeIpcSchema } from "@qualithm/arrow-flight-client"
+import { decodeIpcSchema } from "@qualithm/flight-client"
 
 const info = await client.getFlightInfo({ type: "path", path: ["my", "dataset"] })
 const columns = decodeIpcSchema(info.schema).fields.map((field) => field.name)
@@ -378,7 +378,7 @@ microsecond and nanosecond timestamps into fractional milliseconds. `toJsonRows`
 plain objects without losing a digit.
 
 ```ts
-import { toJsonRows } from "@qualithm/arrow-flight-client"
+import { toJsonRows } from "@qualithm/flight-client"
 
 const table = await client.query("SELECT id, price, created_at FROM orders")
 const rows = toJsonRows(table)
@@ -403,7 +403,7 @@ to get a timestamp as the integer count of its own unit since 1970-01-01.
 `withDescriptor` attaches what an upload is for, a dataset path or a command, to its first message:
 
 ```ts
-import { encodeTableToFlightData, withDescriptor } from "@qualithm/arrow-flight-client"
+import { encodeTableToFlightData, withDescriptor } from "@qualithm/flight-client"
 
 const upload = withDescriptor(encodeTableToFlightData(table), {
   type: "path",
@@ -426,7 +426,7 @@ import {
   FlightPermissionError,
   FlightServerError,
   FlightTimeoutError
-} from "@qualithm/arrow-flight-client"
+} from "@qualithm/flight-client"
 
 try {
   await client.query("SELECT * FROM users")

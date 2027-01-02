@@ -4,7 +4,7 @@ version: v2
 
 modules:
   - path: proto
-    name: buf.build/qualithm/arrow-flight-client
+    name: buf.build/qualithm/flight-client
 
 lint:
   use:

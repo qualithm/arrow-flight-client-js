@@ -4,7 +4,7 @@
  *
  * Packs the build with `npm pack`, installs the tarball into a temporary
  * project with every runtime dependency pinned to its bun.lock version, and
- * imports `@qualithm/arrow-flight-client` and its `./testing` subpath by name
+ * imports `@qualithm/flight-client` and its `./testing` subpath by name
  * in Bun, Node.js and Deno. Deno resolves only from that project's
  * node_modules, never from the registry.
  *

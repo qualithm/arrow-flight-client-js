@@ -24,7 +24,7 @@ import {
   FlightConnectionError,
   FlightError,
   withDescriptor
-} from "@qualithm/arrow-flight-client"
+} from "@qualithm/flight-client"
 import { tableFromArrays } from "apache-arrow"
 
 const host = process.env.FLIGHT_HOST ?? "localhost"

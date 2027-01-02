@@ -1,6 +1,6 @@
 /**
  * Test helpers for code that uses Arrow Flight Client, exported at
- * `@qualithm/arrow-flight-client/testing`.
+ * `@qualithm/flight-client/testing`.
  *
  * @packageDocumentation
  */

@@ -9,7 +9,7 @@ import { FlightError as RefusalError } from "./client/errors.js"
 
 function refuse(): never {
   throw new RefusalError(
-    "@qualithm/arrow-flight-client cannot run in a browser or Worker: it needs node:http2. Use it on a server running Node.js, Bun or Deno"
+    "@qualithm/flight-client cannot run in a browser or Worker: it needs node:http2. Use it on a server running Node.js, Bun or Deno"
   )
 }
 
